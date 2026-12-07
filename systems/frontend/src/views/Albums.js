@@ -1,23 +1,23 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  CContainer, CCard, CCardBody, CRow, CCol, CButton, CAlert, CSpinner, CBadge,
+  CContainer, CCard, CCardBody, CRow, CCol, CButton, CAlert, CSpinner,
   CModal, CModalHeader, CModalTitle, CModalBody, CModalFooter,
   CForm, CFormLabel, CFormInput, CFormTextarea, CFormSelect,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import {
   cilPlus, cilTrash, cilPencil, cilSync, cilLayers, cilCloudUpload, cilCheckCircle,
-  cilDataTransferUp, cilCalendar, cilPeople,
+  cilCalendar, cilSwapHorizontal, cilDataTransferUp, cilPeople,
 } from '@coreui/icons';
-import { albumAPI, deploymentAPI, transferAPI } from '../services/api';
+import { albumAPI, deploymentAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
-import { TRANSFER_ACTIVE_STATUSES } from '../components/TransferPanel';
 import AlbumCard, {
   CARD_WIDTH, CARD_MIN_HEIGHT, getAlbumEditorRoute,
 } from '../components/AlbumCard';
+import { StatusPill, CARD_KIND_ACCENT } from '../components/CardChrome';
 import YearAlbumTemplateModal from '../components/YearAlbumTemplateModal';
-import MassTransferModal from '../components/MassTransferModal';
+import SendToCatalogModal from '../components/SendToCatalogModal';
 
 // ─── Albums ───────────────────────────────────────────────────────────────────
 // Every album in the open catalog, as cards, in one place.
@@ -44,15 +44,15 @@ const activate = (onClick) => ({
 });
 
 const DASHED_CARD_STYLE = {
-  width: CARD_WIDTH, minHeight: CARD_MIN_HEIGHT, border: '2px dashed #ced4da',
-  background: 'transparent', cursor: 'pointer',
+  width: CARD_WIDTH, minHeight: CARD_MIN_HEIGHT, border: '2px dashed #dee2e6',
+  borderRadius: 6, background: 'transparent', cursor: 'pointer', boxShadow: 'none',
 };
 
 // The tile that adds one, sitting at the end of the row - so an empty catalog
 // still shows something to click, and the next album has somewhere to go.
 const AddAlbumCard = ({ onClick }) => (
   <CCol xs="auto">
-    <CCard className="shadow-sm h-auto" style={DASHED_CARD_STYLE} {...activate(onClick)}>
+    <CCard className="h-auto" style={DASHED_CARD_STYLE} {...activate(onClick)}>
       <CCardBody className="d-flex flex-column align-items-center justify-content-center text-center">
         <CIcon icon={cilPlus}
                style={{ width: 26, height: 26, color: '#adb5bd', marginBottom: 8 }} />
@@ -71,7 +71,7 @@ const AddAlbumCard = ({ onClick }) => (
 // catalog with no events; the window then says why nothing can be made.
 const TemplateAlbumCard = ({ onClick }) => (
   <CCol xs="auto">
-    <CCard className="shadow-sm h-auto" style={DASHED_CARD_STYLE} {...activate(onClick)}>
+    <CCard className="h-auto" style={DASHED_CARD_STYLE} {...activate(onClick)}>
       <CCardBody className="d-flex flex-column align-items-center justify-content-center text-center">
         <CIcon icon={cilCalendar}
                style={{ width: 26, height: 26, color: '#adb5bd', marginBottom: 8 }} />
@@ -93,17 +93,17 @@ const TemplateAlbumCard = ({ onClick }) => (
 const DeploymentBadges = ({ deployments }) => {
   if (deployments.length === 0) {
     return (
-      <CBadge color="warning" style={{ fontSize: '0.7rem' }}
-              title="No deployment publishes this album yet">
+      <StatusPill colour="#b07d00" border="#f0c36d"
+                  title="No deployment publishes this album yet">
         not deployed
-      </CBadge>
+      </StatusPill>
     );
   }
   return deployments.map((d) => (
-    <CBadge key={d.id} color="info" style={{ fontSize: '0.7rem' }}
-            title={`Published by the deployment "${d.name}"`}>
+    <StatusPill key={d.id} colour={CARD_KIND_ACCENT.deployment} border="#b9bfef"
+                title={`Published by the deployment "${d.name}"`}>
       {d.name}
-    </CBadge>
+    </StatusPill>
   ));
 };
 
@@ -132,7 +132,7 @@ const DeployButton = ({ deployments, publishedBy, busy, onDeploy }) => {
 
   if (deployments.length === 0) {
     return (
-      <CButton color="primary" size="sm" disabled
+      <CButton color="primary" variant="outline" size="sm" disabled
                title="There is no deployment to publish this album in yet">
         <CIcon icon={cilCloudUpload} className="me-1" />
         Deploy
@@ -142,7 +142,7 @@ const DeployButton = ({ deployments, publishedBy, busy, onDeploy }) => {
 
   const only = deployments.length === 1 ? deployments[0] : null;
   return (
-    <CButton color="primary" size="sm" disabled={busy}
+    <CButton color="primary" variant="outline" size="sm" disabled={busy}
              title={only
                ? `Publish this album in "${only.name}"`
                : 'Choose the deployment to publish this album in'}
@@ -157,56 +157,53 @@ const DeployButton = ({ deployments, publishedBy, busy, onDeploy }) => {
   );
 };
 
-// ─── Send this album to another machine ───────────────────────────────────────
-// Left of Deploy, and the ONLY way to start a transfer: the Transfers page no
-// longer lists albums (transfer-spec.md 3.1).
-//
-// Never disabled for want of content. The card cannot tell whether an album has
-// transferable originals - photo_count comes from its last filter and is null
-// for a tools album, and the real test is every file having a sha256 and being
-// on disk, which is what the endpoint runs. Guessing here would kill the button
-// for albums that can in fact be sent, so the 400 is reported instead (3.2).
-const TransferButton = ({ active, busy, onTransfer }) => (
-  <CButton color="secondary" variant="outline" size="sm" disabled={busy}
-           title={active
-             ? 'A transfer of this album is already running — open it'
-             : 'Send this album\'s original files to another machine'}
-           onClick={onTransfer}>
-    {busy ? <CSpinner size="sm" /> : (
-      <>
-        <CIcon icon={cilDataTransferUp} className="me-1" />
-        {active ? 'Open transfer' : 'Transfer'}
-      </>
-    )}
-  </CButton>
-);
+// ─── Send this album to another machine, or to several people ────────────────
+// Shortcuts into the Transfers page, which is where sending lives: Transfer
+// opens its Sending tab with this album chosen and the send started, Mass
+// transfer opens Sending to multiple with this album chosen. An album already
+// sending, or with an open group of codes, is shown there instead of a second.
+export const TRANSFER_ROUTE = '/albums/transfers';
 
-// ─── Send this album to several people ────────────────────────────────────────
-// Beside Transfer: one code per person, all waiting at once, one deadline
-// (album-mass-transfer-spec.md). An album has at most one open group, so once
-// it has one this opens it rather than starting a second (spec 3.8).
-const MassTransferButton = ({ group, onClick }) => (
+const TransferButton = ({ onClick }) => (
   <CButton color="secondary" variant="outline" size="sm" onClick={onClick}
-           title={group
-             ? 'This album already has a group of codes — open it'
-             : 'Send this album to several people, each with their own code'}>
-    <CIcon icon={cilPeople} className="me-1" />
-    {group ? 'Open group' : 'Mass transfer'}
+           title="Send this album's original files to another machine">
+    <CIcon icon={cilDataTransferUp} className="me-1" />
+    Transfer
   </CButton>
 );
 
-// The card's control row: Transfer and Mass transfer, then Deploy, bottom
-// right. It wraps rather than squeezes: three buttons and a long deployment
-// name do not fit CARD_WIDTH, and Deploy dropping to its own line is better
-// than a truncated label. The deployment hint is a line UNDER them (3.2).
+const MassTransferButton = ({ onClick }) => (
+  <CButton color="secondary" variant="outline" size="sm" onClick={onClick}
+           title="Send this album to several people, each with their own code">
+    <CIcon icon={cilPeople} className="me-1" />
+    Mass transfer
+  </CButton>
+);
+
+// ─── Send this album to another catalog on this installation ──────────────────
+// Copy or move (catalog-transfer-spec.md section 10.1). Owner of both catalogs
+// only, so it shows only to an owner; the dialog lists the catalogs that can
+// receive it, and says so when there are none.
+const SendToCatalogButton = ({ onClick }) => (
+  <CButton color="secondary" variant="outline" size="sm" onClick={onClick}
+           title="Copy or move this album's photos to another catalog you own">
+    <CIcon icon={cilSwapHorizontal} className="me-1" />
+    Send to catalog
+  </CButton>
+);
+
+// The card's control row: Transfer and Mass transfer, Send to catalog, then
+// Deploy, bottom right. It wraps rather than squeezes: four buttons and a long
+// deployment name do not fit CARD_WIDTH, and Deploy dropping to its own line is
+// better than a truncated label. The deployment hint is a line UNDER them (3.2).
 const CardActions = ({
-  deployments, publishedBy, activeTransfer, group, busy, sending, onDeploy,
-  onTransfer, onMassTransfer,
+  deployments, publishedBy, busy, onDeploy, onTransfer, onMassTransfer, onSendToCatalog,
 }) => (
   <>
     <div className="d-flex flex-wrap justify-content-end gap-2">
-      <TransferButton active={activeTransfer} busy={sending} onTransfer={onTransfer} />
-      <MassTransferButton group={group} onClick={onMassTransfer} />
+      <TransferButton onClick={onTransfer} />
+      <MassTransferButton onClick={onMassTransfer} />
+      {onSendToCatalog && <SendToCatalogButton onClick={onSendToCatalog} />}
       <DeployButton deployments={deployments} publishedBy={publishedBy}
                     busy={busy} onDeploy={onDeploy} />
     </div>
@@ -224,19 +221,15 @@ const Albums = () => {
   const navigate = useNavigate();
   const { activeCatalog } = useCatalog();
   const catalogId = activeCatalog?.id;
+  const isOwner = !activeCatalog?.role || activeCatalog.role === 'owner';
+  // The album the "Send to catalog" dialog is open for.
+  const [sendAlbum, setSendAlbum] = useState(null);
 
   const [albums, setAlbums] = useState([]);
   const [deployments, setDeployments] = useState([]);
-  const [transfers, setTransfers] = useState([]);
-  const [batches, setBatches] = useState([]);
-  // The album the "several people" dialog is open for.
-  const [massAlbum, setMassAlbum] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [busyId, setBusyId] = useState(null);
-  // Separate from busyId: a transfer POST ends in a navigation, not a reload,
-  // and the card should not look as though it were deleting itself meanwhile.
-  const [sendingId, setSendingId] = useState(null);
 
   // The album waiting for a deployment to be chosen, when there is more than
   // one to choose from.
@@ -254,19 +247,13 @@ const Albums = () => {
     if (!catalogId) { setLoading(false); return; }
     try {
       // Deployments come along for what publishes each album and for the
-      // optional attach below; transfers, for which albums are mid-send. Three
-      // calls in one round trip rather than three renders - a card that cannot
-      // say which of the three states it is in is worse than a card that
-      // arrives a moment later.
-      const [alb, dep, tra] = await Promise.all([
+      // optional attach below. Both in one round trip rather than two renders.
+      const [alb, dep] = await Promise.all([
         albumAPI.getAll(catalogId),
         deploymentAPI.getAll(catalogId),
-        transferAPI.list(catalogId),
       ]);
       setAlbums(alb.data || []);
       setDeployments(dep.data?.deployments || []);
-      setTransfers(tra.data?.transfers || []);
-      setBatches(tra.data?.batches || []);
       setError(null);
     } catch (e) {
       setError(e?.response?.data?.error || 'Could not load albums.');
@@ -315,72 +302,6 @@ const Albums = () => {
       await deploymentAPI.publish(catalogId, d.id);
     }
   }, 'Could not deploy that album.');
-
-  // The running send for this album, so the card offers the transfer that
-  // exists rather than starting a duplicate the backend refuses (409).
-  // Group members do not count: a group and a single send of one album never
-  // collide, so neither blocks the other (album-mass-transfer-spec.md 3.8).
-  const activeTransferFor = (albumId) => transfers.find(
-    (t) => t.direction === 'send' && t.album_id === albumId && !t.batch_id
-           && TRANSFER_ACTIVE_STATUSES.includes(t.status));
-
-  // The album's group that still has someone to reach - is_open is the
-  // backend's own test, the one its 409 uses.
-  const openGroupFor = (albumId) => batches.find(
-    (b) => b.album_id === albumId && b.is_open);
-
-  const startMassTransfer = (album) => {
-    const group = openGroupFor(album.id);
-    if (group) { navigate(`/albums/transfers/batches/${group.id}`); return; }
-    setMassAlbum(album);
-  };
-
-  const massCreated = (batchId, missing) => {
-    setMassAlbum(null);
-    const notice = missing?.length
-      ? `${missing.length} original file(s) are missing on disk and will be reported `
-        + `as failed: ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? '…' : ''}`
-      : null;
-    navigate(`/albums/transfers/batches/${batchId}`, notice ? { state: { notice } } : undefined);
-  };
-
-  // Send the album's originals to another machine.
-  //
-  // Ends on the Transfers page, in THIS tab. The live transfer has a permanent
-  // home there now - the first row rebuilds itself from the transfer list and
-  // the socket on every visit - so nothing is pinned to the tab this was
-  // started from, and a second tab would cost a socket connection per copy
-  // (transfer-spec.md 3.3).
-  const startTransfer = async (album) => {
-    const running = activeTransferFor(album.id);
-    if (running) { navigate('/albums/transfers'); return; }
-
-    setSendingId(album.id);
-    setError(null);
-    try {
-      const r = await transferAPI.start(catalogId, album.id);
-      const missing = r.data?.missing_files || [];
-      if (missing.length) {
-        // Named up front rather than discovered as failures one by one halfway
-        // through a multi-gigabyte transfer.
-        setError(`${missing.length} original file(s) are missing on disk and will `
-          + `be reported as failed: ${missing.slice(0, 3).join(', ')}`
-          + `${missing.length > 3 ? '…' : ''}`);
-      }
-      navigate('/albums/transfers');
-    } catch (e) {
-      // 409 means one is already running: the card's view of that can be a few
-      // seconds stale, and the panel on the Transfers page shows the running
-      // one, so there is nothing to report.
-      if (e?.response?.status === 409) {
-        navigate('/albums/transfers');
-        return;
-      }
-      setError(e?.response?.data?.error || 'Could not start the transfer.');
-    } finally {
-      setSendingId(null);
-    }
-  };
 
   // Publish the album in a deployment: BUILD IT, then attach it.
   //
@@ -525,13 +446,13 @@ const Albums = () => {
                 <CardActions
                   deployments={deployments}
                   publishedBy={publishedBy}
-                  activeTransfer={!!activeTransferFor(album.id)}
-                  group={openGroupFor(album.id)}
                   busy={busy}
-                  sending={sendingId === album.id}
                   onDeploy={(only) => startDeploy(album, only)}
-                  onTransfer={() => startTransfer(album)}
-                  onMassTransfer={() => startMassTransfer(album)}
+                  onTransfer={() => navigate(`${TRANSFER_ROUTE}?tab=send`,
+                    { state: { sendAlbumId: album.id, startSend: true } })}
+                  onMassTransfer={() => navigate(`${TRANSFER_ROUTE}?tab=multiple`,
+                    { state: { sendAlbumId: album.id } })}
+                  onSendToCatalog={isOwner ? () => setSendAlbum(album) : null}
                 />
               </AlbumCard>
             );
@@ -541,9 +462,13 @@ const Albums = () => {
         </CRow>
       )}
 
-      <MassTransferModal visible={massAlbum !== null} album={massAlbum}
-                         catalogId={catalogId} onClose={() => setMassAlbum(null)}
-                         onCreated={massCreated} />
+      <SendToCatalogModal visible={sendAlbum !== null} album={sendAlbum}
+                          catalogId={catalogId} catalogName={activeCatalog?.name}
+                          onClose={() => setSendAlbum(null)}
+                          onStarted={(t) => {
+                            setSendAlbum(null);
+                            navigate('/albums/transfers', { state: { catalogTransferId: t.id } });
+                          }} />
 
       {/* Which deployment, when there is more than one. A modal rather than a
           dropdown on the card: the choice decides the album's public URL, and a

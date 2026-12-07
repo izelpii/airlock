@@ -196,17 +196,8 @@ def seed_default_workflows(catalog_db, path=None):
 PET_SCRIPTS = ('pe_identify_pets.py', 'pe_cluster_pets.py')
 
 
-def create_pet_workflows(catalog_db, path=None):
-    """
-    Create the pet workflows for one catalog, from their defaults.json entries.
-
-    Built from the manifest rather than from literals here so that their names,
-    descriptions and types live in one place with every other workflow's - a
-    second copy would drift, and the queue resolves chains by script basename
-    so a typo produces a workflow that runs when clicked and is in no chain.
-
-    Idempotent: returns the names it created, which is empty on a second call.
-    """
+def _create_on_demand(catalog_db, scripts, path=None):
+    """Create the rows for `scripts` from defaults.json; returns the names created."""
     from models import WorkflowModel
 
     by_script = manifest_by_script(path)
@@ -215,7 +206,7 @@ def create_pet_workflows(catalog_db, path=None):
                 for w in model.get_all()}
 
     created = []
-    for script in PET_SCRIPTS:
+    for script in scripts:
         if script in existing:
             continue
         entry = by_script.get(script)
@@ -233,6 +224,36 @@ def create_pet_workflows(catalog_db, path=None):
     return created
 
 
+def _remove_on_demand(catalog_db, scripts):
+    """Delete the rows for `scripts`; returns the names removed. Data is left alone."""
+    from models import WorkflowModel
+
+    model = WorkflowModel(catalog_db)
+    removed = []
+    for w in model.get_all():
+        if os.path.basename(w.get('python_script') or '') in scripts:
+            try:
+                model.delete(w['id'])
+                removed.append(w.get('name'))
+            except Exception:
+                continue
+    return removed
+
+
+def create_pet_workflows(catalog_db, path=None):
+    """
+    Create the pet workflows for one catalog, from their defaults.json entries.
+
+    Built from the manifest rather than from literals here so that their names,
+    descriptions and types live in one place with every other workflow's - a
+    second copy would drift, and the queue resolves chains by script basename
+    so a typo produces a workflow that runs when clicked and is in no chain.
+
+    Idempotent: returns the names it created, which is empty on a second call.
+    """
+    return _create_on_demand(catalog_db, PET_SCRIPTS, path)
+
+
 def remove_pet_workflows(catalog_db):
     """
     Delete the pet workflows for one catalog.
@@ -244,18 +265,24 @@ def remove_pet_workflows(catalog_db):
     sync_default_workflows()'s watermark means these deletions stick rather than
     being re-seeded on the next start, because the pet scripts are not defaults.
     """
-    from models import WorkflowModel
+    return _remove_on_demand(catalog_db, PET_SCRIPTS)
 
-    model = WorkflowModel(catalog_db)
-    removed = []
-    for w in model.get_all():
-        if os.path.basename(w.get('python_script') or '') in PET_SCRIPTS:
-            try:
-                model.delete(w['id'])
-                removed.append(w.get('name'))
-            except Exception:
-                continue
-    return removed
+
+# ── Reverse image search: created on demand, the pets pattern ────────────────
+# documentation/specs/reverseImageSearch-spec.md section 10. The switch creates
+# the row; switching off removes it and KEEPS embeddings.db.
+
+IMAGE_SEARCH_SCRIPTS = ('ai_index_images.py',)
+
+
+def create_image_search_workflows(catalog_db, path=None):
+    """Create "Index Photos for Image Search" for one catalog. Idempotent."""
+    return _create_on_demand(catalog_db, IMAGE_SEARCH_SCRIPTS, path)
+
+
+def remove_image_search_workflows(catalog_db):
+    """Delete the index workflow row. embeddings.db is NOT touched."""
+    return _remove_on_demand(catalog_db, IMAGE_SEARCH_SCRIPTS)
 
 
 # ── Keeping an existing catalog in step with the manifest ────────────────────

@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  CAlert, CBadge, CButton, CCard, CCardBody, CContainer, CSpinner,
+  CAlert, CButton, CCard, CCardBody, CContainer, CSpinner,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilBookmark } from '@coreui/icons';
 import { savedSearchAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
 import { API_HOST } from '../config';
+import { CardHead, StatusPill, cardChromeStyle } from '../components/CardChrome';
 
 // ─── Content · Saved searches ─────────────────────────────────────────────────
 // documentation/architecture/search-spec.md section 7.
@@ -19,6 +20,9 @@ import { API_HOST } from '../config';
 
 export const describeQuery = (query) => {
   const p = new URLSearchParams(query || '');
+  // Reverse image search results (reverseImageSearch-spec.md section 9.5).
+  if (p.get('similar_to')) return `photos like #${p.get('similar_to')}`;
+  if (p.get('similar') === 'upload') return 'photos like an uploaded picture';
   const parts = [];
   if (p.get('q')) parts.push(`“${p.get('q')}”`);
   if (p.get('date')) parts.push(p.get('date'));
@@ -28,7 +32,22 @@ export const describeQuery = (query) => {
   if (p.get('location')) parts.push('a place');
   if (p.get('type')) parts.push(p.get('type'));
   if (p.get('camera')) parts.push(p.get('camera'));
+  if (p.get('date_invalid') === '1') parts.push('date marked wrong');
+  if (p.get('date_invalid') === '0') parts.push('date not marked wrong');
+  if (p.get('date_source')) parts.push(`date from ${p.get('date_source')}`);
   return parts.join(' · ') || 'everything';
+};
+
+/**
+ * Where "Run again" goes for a saved query: a reverse image search by catalog
+ * photo opens that page again; one from an upload cannot be re-run (the picture
+ * was not kept) and gives null; anything else is a plain Search.
+ */
+export const rerunTarget = (query) => {
+  const p = new URLSearchParams(query || '');
+  if (p.get('similar_to')) return `/search/image?file=${encodeURIComponent(p.get('similar_to'))}`;
+  if (p.get('similar') === 'upload') return null;
+  return '/search';
 };
 
 const when = (iso) => (iso ? new Date(iso).toLocaleDateString(undefined,
@@ -94,20 +113,19 @@ const SavedSearches = () => {
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
         {(rows || []).map((s) => (
-          <CCard key={s.id} style={{ width: 260, cursor: 'pointer' }} className="shadow-sm"
+          <CCard key={s.id}
+                 style={{ width: 260, cursor: 'pointer', ...cardChromeStyle('savedSearch') }}
                  onClick={() => navigate(`/saved-searches/${s.id}`)}>
+            <CardHead compact kind="savedSearch" title={s.name}
+                      meta={<span className="text-truncate">{describeQuery(s.query)}</span>} />
             <div style={{ height: 150, background: '#f1f3f5', overflow: 'hidden' }}>
               {s.cover_thumb_url && (
                 <img src={`${API_HOST}${s.cover_thumb_url}`} alt="" loading="lazy"
                      style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
               )}
             </div>
-            <CCardBody className="p-2">
-              <div className="fw-semibold text-truncate">{s.name}</div>
-              <div className="text-body-secondary text-truncate" style={{ fontSize: '0.78rem' }}>
-                {describeQuery(s.query)}
-              </div>
-              <div style={{ fontSize: '0.8rem' }} className="mt-1">
+            <CCardBody style={{ padding: '8px 8px 10px 12px' }}>
+              <div style={{ fontSize: '0.8rem', color: '#495057' }}>
                 <strong>{s.file_count.toLocaleString()}</strong> photos and videos
                 {s.first_taken && (
                   <span className="text-body-secondary"> · {s.first_taken.slice(0, 4)}
@@ -115,14 +133,14 @@ const SavedSearches = () => {
                       ? `–${s.last_taken.slice(0, 4)}` : ''}</span>
                 )}
               </div>
-              <div className="text-body-secondary" style={{ fontSize: '0.72rem' }}>
+              <div style={{ fontSize: '0.72rem', color: '#868e96' }}>
                 {s.created_by_name ? `${s.created_by_name} · ` : ''}changed {when(s.updated_at)}
               </div>
               {s.idle && (
                 <div className="d-flex align-items-center justify-content-between mt-1">
-                  <CBadge color="warning" className="text-dark" style={{ fontWeight: 500 }}>
+                  <StatusPill colour="#b07d00" border="#f0c36d">
                     will be deleted on {when(s.delete_on)}
-                  </CBadge>
+                  </StatusPill>
                   <CButton size="sm" color="link" className="p-0" onClick={(e) => keep(e, s)}>Keep</CButton>
                 </div>
               )}

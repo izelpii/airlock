@@ -12,9 +12,12 @@ are invisible in every gallery. This gives each one:
 
   a POSTER  - a square still, registered as TYPE THUMBNAIL 320, which is what
               makes a video appear in a thumbnail grid at all;
-  a PROXY   - only when the source is not already browser-playable. Most phone
-              and camera video is H.264/AAC in a faststart MP4 and needs
-              nothing, so this usually writes no file (spec section 4).
+  a PROXY   - the playable file. Most phone and camera video is already
+              H.264/AAC in a faststart MP4 and is not re-encoded: the original
+              is hard-linked in as the proxy (or copied, across filesystems),
+              so a published album can play it - the gallery serves only
+              cache/ (player-api-spec.md section 9, P1). Run this once after
+              upgrading to give existing passthrough videos that link.
 
 Requires ffmpeg and ffprobe. Without them the script reports what it would have
 done and exits without writing, rather than failing per file.
@@ -32,15 +35,21 @@ Refreshing
 
 also REBUILDS every existing proxy that is smaller than the current settings
 would make it (lib.utilities.VIDEO_PROXY_MAX_EDGE, VIDEO_PROXY_CRF) - for when
-those settings are raised, as they were from 720/CRF 28 to 1280/CRF 23. The new
-file keeps the old one's name, so published albums keep pointing at it; publish
-the albums again for their manifests to carry the new dimensions.
+those settings are raised, as they were from 720/CRF 28 to 1280/CRF 23 - and
+every proxy still labelled HDR (BT.2020 HLG or PQ), made before HDR sources
+were converted to SDR: those play blown out on Apple TV. The new file keeps the
+old one's name, but it is a NEW file: a published album holds a hard link to
+the old one, so publish the albums again for them to serve the new proxy.
+
+Image groups: the SECONDARY half of a group (a Live Photo's .MOV beside its
+HEIC, a camera clip grouped with its stills) is left alone, exactly as the
+import leaves it - the group shows as its primary. Counted as "grouped under a
+photo" in the summary.
 
 Idempotent: each of the two steps is skipped when its own row already exists,
 so a video that got a poster but whose transcode failed is repaired on a re-run.
-A video that needs no proxy writes no row and is therefore re-probed each time -
-cheap, and the only way a failed transcode is ever distinguishable from one that
-was never needed.
+A passthrough video now gets a row too (its linked original), so a re-run skips
+it like any other; one whose original could not be placed is re-probed next time.
 """
 
 import argparse
@@ -55,6 +64,7 @@ sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.join(_HERE, 'workflows'))
 
 from catalog import Catalog  # noqa: E402
+import album_templates  # noqa: E402
 from media_types import is_video_file  # noqa: E402
 from migration_utils import resolve_catalog_dir  # noqa: E402
 from lib.utilities import (  # noqa: E402
@@ -100,11 +110,16 @@ def _refresh_proxy(conn, row, source, target_dir, dry_run):
         return 'failed'
     want = min(max(info['width'], info['height']), VIDEO_PROXY_MAX_EDGE)
     have = max(proxy['width'] or 0, proxy['height'] or 0)
+    # A proxy still labelled HDR was made before HDR became SDR: blown out on
+    # Apple TV, which obeys the labels (lib/video_proxy.sdr_filter).
+    current = _ffprobe_streams(os.path.join(target_dir, proxy['alternative_file_path'] or ''))
+    hdr = bool(current and current.get('hdr'))
     # x264 needs even dimensions, so a copy can land a pixel short of `want`.
-    if have >= want - 2:
+    if have >= want - 2 and not hdr:
         return 'current'
+    why = 'HDR -> SDR' if hdr else f'{have}px -> {want}px'
     if dry_run:
-        print(f"    [dry-run] would rebuild {row['file_name']}: {have}px -> {want}px")
+        print(f"    [dry-run] would rebuild {row['file_name']}: {why}")
         return 'refreshed'
 
     stem = proxy['alternative_file_name'][:-len('_proxy.mp4')] \
@@ -115,8 +130,8 @@ def _refresh_proxy(conn, row, source, target_dir, dry_run):
         print(f"    [fail] could not rebuild the proxy for {row['file_name']}")
         return 'failed'
     if not new.get('path'):
-        # Small and browser-ready enough to play as-is. The existing proxy
-        # still works, and a gallery needs one, so it stays.
+        # Plays as-is, but could not be linked in. The existing proxy still
+        # works, and a gallery needs one, so it stays.
         print(f"    [kept] {row['file_name']}: original plays as-is; existing proxy kept")
         return 'kept'
     rel = os.path.relpath(new['path'], target_dir)
@@ -129,14 +144,14 @@ def _refresh_proxy(conn, row, source, target_dir, dry_run):
     conn.commit()
     if os.path.abspath(old_abs) != os.path.abspath(new['path']) and os.path.exists(old_abs):
         os.remove(old_abs)
-    print(f"    [rebuilt] {row['file_name']}: {have}px -> {new['width']}x{new['height']} "
+    print(f"    [rebuilt] {row['file_name']}: {why}, now {new['width']}x{new['height']} "
           f"({new['size'] // 1024} KB)")
     return 'refreshed'
 
 
 def migrate_catalog(catalog, dry_run=False, catalogs_root=None, refresh=False):
     summary = {'passthrough': 0, 'proxied': 0, 'posters': 0, 'refreshed': 0,
-               'skipped': 0, 'missing': 0, 'failed': 0}
+               'skipped': 0, 'secondary': 0, 'missing': 0, 'failed': 0}
 
     if not catalog.target_directory:
         print(f"  [skip] Catalog '{catalog.name}' has no target_directory.")
@@ -161,7 +176,22 @@ def migrate_catalog(catalog, dry_run=False, catalogs_root=None, refresh=False):
     rows = [r for r in conn.execute(
         'SELECT id, file_name, file_path, master_datetime FROM file_contents' + live
     ).fetchall() if is_video_file(r['file_name'] or '')]
-    print(f"  {len(rows)} video(s) in this catalog.")
+
+    # The SECONDARY half of an image group - a Live Photo's .MOV beside its HEIC,
+    # a camera's clip grouped with its stills - is given no derivatives by the
+    # import on purpose: the group shows as its primary. This used to process
+    # them anyway, which on a real library meant ~32,000 clips transcoded and
+    # turned into visible videos (2026-11-11). Same rule the albums use.
+    has_groups = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_groups'").fetchone()
+    secondaries = set()
+    if has_groups and 'image_group_id' in cols:
+        secondaries = {r[0] for r in conn.execute(album_templates.PAIR_SECONDARY_IDS)}
+    summary['secondary'] = sum(1 for r in rows if r['id'] in secondaries)
+    rows = [r for r in rows if r['id'] not in secondaries]
+    print(f"  {len(rows)} video(s) in this catalog"
+          + (f", plus {summary['secondary']} grouped under a photo (left alone)."
+             if summary['secondary'] else '.'))
 
     for row in rows:
         name = row['file_name']
@@ -212,10 +242,9 @@ def migrate_catalog(catalog, dry_run=False, catalogs_root=None, refresh=False):
 
         created = _parse_creation_date(row)
 
-        # A passthrough video writes NO row, so there is nothing to record that
-        # it was examined - it is re-probed on every run. That costs one ffprobe
-        # and a header read, which is the price of being able to repair a failed
-        # transcode at all.
+        # A passthrough video comes back WITH a path - its original linked into
+        # cache/Videos - and is recorded like a proxy. Without a path it could
+        # not be placed, writes no row, and is re-probed on the next run.
         proxy = None if has_proxy else create_video_proxy(
             source, target_dir, creation_date=created)
         if has_proxy:
@@ -233,10 +262,10 @@ def migrate_catalog(catalog, dry_run=False, catalogs_root=None, refresh=False):
                  proxy['characteristic'], proxy['width'], proxy['height'],
                  'video_proxy'))
             print(f"    [{proxy['action']}] {name} -> {proxy['name']}")
-            summary['proxied'] += 1
+            summary['passthrough' if proxy['action'] == 'passthrough' else 'proxied'] += 1
         else:
-            print(f"    [passthrough] {name} already browser-playable")
-            summary['passthrough'] += 1
+            print(f"    [fail] {name} plays as-is but could not be placed in cache/")
+            summary['failed'] += 1
 
         poster = None if has_poster else create_video_poster(
             source, target_dir, creation_date=created)
@@ -264,7 +293,7 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--refresh-proxies', action='store_true',
                         help='also rebuild existing proxies smaller than the current '
-                             'settings would make them')
+                             'settings would make them, or still labelled HDR')
     parser.add_argument('--catalogs-root',
                         help='Directory holding catalog folders on this machine, when the '
                              'stored target_directory is a container path.')
@@ -286,7 +315,7 @@ def main():
         catalogs = Catalog.get_all()
 
     total = {'passthrough': 0, 'proxied': 0, 'posters': 0, 'refreshed': 0,
-             'skipped': 0, 'missing': 0, 'failed': 0}
+             'skipped': 0, 'secondary': 0, 'missing': 0, 'failed': 0}
     for cat in catalogs:
         print(f"\nCatalog '{cat.name}' (id={cat.id}), target={cat.target_directory}")
         result = migrate_catalog(cat, dry_run=args.dry_run,
@@ -296,11 +325,12 @@ def main():
             total[k] += result.get(k, 0)
 
     verb = 'Would process' if args.dry_run else 'Processed'
-    print(f"\n{verb}: {total['proxied']} proxied, {total['passthrough']} already playable, "
+    print(f"\n{verb}: {total['proxied']} proxied, {total['passthrough']} linked as-is, "
           f"{total['posters']} poster(s)"
           + (f", {total['refreshed']} rebuilt at the current size." if args.refresh_proxies
              else '.'))
     for key, label in (('skipped', 'Already had derivatives'),
+                       ('secondary', 'Grouped under a photo, left alone'),
                        ('missing', 'Source file missing'),
                        ('failed', 'Failed')):
         if total[key]:

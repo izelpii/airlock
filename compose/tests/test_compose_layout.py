@@ -261,6 +261,7 @@ def test_only_the_gateway_publishes_ports():
 # set by docker-compose.yml, documented for settings.env, or explained here.
 SCRIPT_TO_SERVICE = {
     'backend': 'backend', 'backend-deepface': 'deepface', 'backend-pets': 'pets',
+    'backend-clip': 'clip',
     'backend-vision': 'vision', 'backend-albums': 'albums', 'backend-geoloc': 'geoloc',
     'backend-transcode': 'transcode', 'album-gallery': 'gallery', 'gateway': 'gateway',
 }

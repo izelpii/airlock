@@ -106,6 +106,7 @@ only when some catalog has pets turned on.
 | `backend-transcode` | 5004 | none (direct) | native or container | Browser copies and poster frames for video |
 | `backend-albums` | 5005 | `albums.airlock.lan` | container | Turns an album prompt into a SQL filter via Ollama |
 | `backend-pets` | 5006 | `pets.airlock.lan` | container, only if a catalog uses pets | Animal detection and identity embeddings |
+| `backend-clip` | 5007 | `clip.airlock.lan` | container, only if a catalog uses reverse image search | One 384-d image vector per picture (DINOv2 ViT-S/14, ONNX) |
 | `album-gallery` | 3001 | `/gallery/`, `gallery.airlock.lan`, `<catalog>.airlock.lan` | container | Serves published album deployments |
 | Ollama | 11434 | `ollama.airlock.lan` | host process | LLM / vision models |
 
@@ -279,6 +280,7 @@ backups run on their own schedule, never through the queue (v6.3.2).
 | 70 | `ai_contextual_recognition_workflow.py` | Re-rank Matches by Context |
 | 80 | `pe_identify_pets.py` | Measure and Match Pets (pets only) |
 | 90 | `pe_cluster_pets.py` | Group Unnamed Pets (pets only) |
+| 95 | `ai_index_images.py` | Index Photos for Image Search (image search only) |
 
 Import workflows are created per storage route rather than seeded, and every
 catalog also always has **Import transfers**: an Import workflow reading its
@@ -303,6 +305,21 @@ scripts.
   identity (512-d, ONNX) tells them apart. Chosen per catalog — on by default
   for a new one — and a catalog with pets off costs nothing but empty tables:
   no calls, and no container unless some other catalog has pets on.
+- **backend-clip** — a picture in, 384 numbers out (Meta's DINOv2 ViT-S/14,
+  Apache 2.0, ONNX, exported once by `tools/export_image_model.py`; the name
+  is from the first design, which used CLIP). It never opens a
+  catalog: *Index Photos for Image Search* stores one vector per primary file
+  in `<catalog>/embeddings.db`, and the backend answers Reverse image search
+  from an in-memory copy of that file with one matrix multiply
+  (`image_index.py`, `image_search.py`). Per catalog, on by default for a new
+  one; off costs nothing.
+- **Catalog transfers** (no service of their own) — an album copied or moved
+  to another catalog on the same installation is staged into the target's
+  `transfers/` and imported by its *Import transfers*, like an upload. The
+  rows live in the application database (`catalog_transfers.py`), the phases
+  run on a backend thread (`catalog_transfer_runner.py`), and a move purges the
+  source only after the target holds a verified copy
+  (`catalog-transfer-spec.md`).
 - **backend-transcode** — browser-playable video copies and poster frames on
   catalog-relative paths.
 - **backend-geoloc** — `GET /poi` returns named places near a coordinate

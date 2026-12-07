@@ -1,24 +1,49 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { CContainer, CAlert, CButton } from '@coreui/react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import {
+  CContainer, CAlert, CButton, CRow, CCol, CTabContent, CTabPane,
+} from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilPlus } from '@coreui/icons';
 import WorkflowQueue from '../components/WorkflowQueue';
 import WorkflowCanvas from '../components/WorkflowCanvas';
 import WorkflowForm from '../components/WorkflowForm';
+import WorkflowExecutionsReport from '../components/WorkflowExecutionsReport';
 import { useCatalog } from '../context/CatalogContext';
 import { queueAPI, workflowAPI } from '../services/api';
 
 // ─── Workflows ────────────────────────────────────────────────────────────────
-// The queue on top - "what is happening now" - and below it the pipeline drawn
-// as it actually runs: "what runs after what, and why". This replaced a list of
-// cards, which could show every workflow but had no way to show an ordering.
+// The queue in a left column - "what is happening now", with each run's
+// progress - laid out as the Transfers page lays out Recent transfers. Beside it
+// two tabs: Pipeline, drawn as it actually runs ("what runs after what, and
+// why"), and Executions, what has run (it was the Workflow Executions report).
+// The pipeline replaced a list of cards, which could show every workflow but
+// had no way to show an ordering.
 // The catalog's backups are drawn in the same picture, in a row of their own and
 // connected to nothing (WorkflowCanvas); they used to be a card of their own
 // above it.
 //
 // Everything the cards could do is on a node: run, queue, edit, remove.
+// The queue's column: wide enough for a row's name, badge and Stop buttons,
+// which were drawn for a narrow rail (WorkflowQueue).
+const QUEUE_WIDTH = 360;
+
+export const WORKFLOW_TABS = [['pipeline', 'Pipeline'], ['executions', 'Executions']];
+
+const tabFromSearch = (search) => {
+  const t = new URLSearchParams(search).get('tab');
+  return WORKFLOW_TABS.some(([k]) => k === t) ? t : 'pipeline';
+};
+
 const Workflows = () => {
   const { activeCatalog } = useCatalog();
+  const location = useLocation();
+  const navigate = useNavigate();
+  // The tab is in the address, so a link (the Dashboard's failed runs, an
+  // upload's "See what failed") can open Executions directly.
+  const tab = tabFromSearch(location.search);
+  const setTab = (key) => navigate(
+    { search: key === 'pipeline' ? '' : `?tab=${key}` }, { replace: true });
   const [notice, setNotice] = useState(null);
   const [error, setError] = useState(null);
   const [showForm, setShowForm] = useState(false);
@@ -90,7 +115,7 @@ const Workflows = () => {
 
   // Both buttons go through the QUEUE, exactly as the workflow cards do. A
   // direct workflowAPI.execute() would run it, but with no queue row its
-  // progress would appear nowhere - the queue panel above is the one place a
+  // progress would appear nowhere - the queue panel is the one place a
   // run is watched, so it is the one way in.
   //
   // The only difference between them is run_now: front of the queue and started
@@ -117,7 +142,7 @@ const Workflows = () => {
         runNow,
       );
       setNotice(runNow
-        ? `Started "${node.name}". Watch the queue above — anything that depends `
+        ? `Started "${node.name}". Watch the queue on the left — anything that depends `
           + 'on it will follow automatically.'
         : `Queued "${node.name}". It will start when the workflows before it finish.`);
     } catch (e) {
@@ -222,10 +247,6 @@ const Workflows = () => {
         </CAlert>
       )}
 
-      <div className="mb-4">
-        <WorkflowQueue catalogId={activeCatalog.id} />
-      </div>
-
       {notice && (
         <CAlert color="success" dismissible onClose={() => setNotice(null)}
                 style={{ fontSize: '0.85rem' }}>
@@ -239,15 +260,68 @@ const Workflows = () => {
         </CAlert>
       )}
 
-      <WorkflowCanvas
-        key={`${activeCatalog.id}-${refreshKey}`}
-        catalogId={activeCatalog.id}
-        onRun={(n) => enqueue(n, true)}
-        onQueue={(n) => enqueue(n, false)}
-        onEdit={edit}
-        onDelete={remove}
-        canManageBackups={!activeCatalog.role || activeCatalog.role === 'owner'}
-      />
+      <CRow className="g-4 align-items-start">
+        {/* ── Left: the queue, with each run's progress. Spans the width on
+            a narrow window (xs={12}) rather than squeezing the tabs. */}
+        <CCol xs={12} xl="auto" style={{ width: QUEUE_WIDTH, maxWidth: '100%' }}
+              data-testid="queue-column">
+          <WorkflowQueue catalogId={activeCatalog.id} />
+        </CCol>
+
+        {/* ── Right: the tabs, drawn as the Catalogs and Transfers pages draw
+            theirs - labels on one white panel, the selected one underlined in
+            the menu's blue, the light page grey beneath. */}
+        <CCol xs={12} xl style={{ minWidth: 0 }}>
+          <div className="bg-white rounded" style={{ border: '1px solid #dee2e6' }}>
+            <div role="tablist" className="d-flex px-3"
+                 style={{ borderBottom: '1px solid #dee2e6' }}>
+              {WORKFLOW_TABS.map(([key, text]) => {
+                const on = tab === key;
+                return (
+                  <button key={key} type="button" role="tab" aria-selected={on}
+                          onClick={() => setTab(key)}
+                          className="catalog-tab"
+                          style={{
+                            background: 'none', border: 'none',
+                            padding: '0.85rem 1.1rem 0.7rem',
+                            marginBottom: -1,
+                            borderBottom: `2px solid ${on ? '#1976d2' : 'transparent'}`,
+                            color: on ? '#1976d2' : '#5c6873',
+                            fontWeight: on ? 600 : 500,
+                            fontSize: '0.95rem',
+                            cursor: 'pointer',
+                          }}>
+                    {text}
+                  </button>
+                );
+              })}
+            </div>
+            <CTabContent className="bg-light rounded-bottom p-3">
+              {/* Each mounts only while shown: the canvas polls the graph and
+                  sizes itself to the visible box, and the executions load the
+                  catalog's whole history - neither is worth doing hidden. */}
+              {tab === 'pipeline' && (
+                <CTabPane role="tabpanel" visible>
+                  <WorkflowCanvas
+                    key={`${activeCatalog.id}-${refreshKey}`}
+                    catalogId={activeCatalog.id}
+                    onRun={(n) => enqueue(n, true)}
+                    onQueue={(n) => enqueue(n, false)}
+                    onEdit={edit}
+                    onDelete={remove}
+                    canManageBackups={!activeCatalog.role || activeCatalog.role === 'owner'}
+                  />
+                </CTabPane>
+              )}
+              {tab === 'executions' && (
+                <CTabPane role="tabpanel" visible>
+                  <WorkflowExecutionsReport catalogId={activeCatalog.id} />
+                </CTabPane>
+              )}
+            </CTabContent>
+          </div>
+        </CCol>
+      </CRow>
 
       <WorkflowForm
         visible={showForm}

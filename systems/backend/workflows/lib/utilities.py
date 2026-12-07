@@ -514,10 +514,11 @@ def is_image_file(file_path):
 
 def is_raw_file(file_path):
     """Check if file is a RAW image format or HEIC that requires ExifTool"""
-    # Include HEIC/HEIF formats as they need ExifTool for proper EXIF extraction
-    raw_extensions = {'.cr3', '.cr2', '.nef', '.arw', '.dng', '.raf', '.orf', '.rw2', '.heic', '.heif'}
+    # media_types.EXIFTOOL_EXTENSIONS: every RAW format, and HEIC, whose EXIF
+    # Pillow reads unreliably. Was a private list of eight RAW formats, so a
+    # Pentax or Samsung RAW never paired with its JPG (fix-raw-import-spec.md).
     ext = os.path.splitext(file_path)[1].lower()
-    return ext in raw_extensions
+    return ext in EXIFTOOL_EXTENSIONS
 
 
 def is_heic_file(file_path):
@@ -839,7 +840,7 @@ def create_thumbnail(alt_path, alt_name, target_dir, size=72):
 # from one place.
 try:
     from media_types import (  # noqa: F401
-        VIDEO_EXTENSIONS, IMAGE_EXTENSIONS, is_video_file, is_ignored_file,
+        VIDEO_EXTENSIONS, IMAGE_EXTENSIONS, EXIFTOOL_EXTENSIONS, is_video_file, is_ignored_file,
         ignore_reason, is_ignored_directory, is_raw_original, original_kind,
     )
 except ImportError:  # pragma: no cover - direct import when the root is not on the path
@@ -847,7 +848,7 @@ except ImportError:  # pragma: no cover - direct import when the root is not on 
     _sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__)))))
     from media_types import (  # noqa: F401
-        VIDEO_EXTENSIONS, IMAGE_EXTENSIONS, is_video_file, is_ignored_file,
+        VIDEO_EXTENSIONS, IMAGE_EXTENSIONS, EXIFTOOL_EXTENSIONS, is_video_file, is_ignored_file,
         ignore_reason, is_ignored_directory, is_raw_original, original_kind,
     )
 
@@ -991,18 +992,78 @@ def _cache_dir_for(target_dir, creation_date):
                         f'{_date.year:04d}', f'{_date.month:02d}', f'{_date.day:02d}')
 
 
+def _link_playable_original(original_path, proxy_path, r):
+    """
+    Put an already-playable original at proxy_path; the proxy-shaped dict, or None.
+
+    A passthrough video used to get no file and no row at all - "the frontend
+    plays the original". The app's own pages could; a published album cannot:
+    the gallery serves only what sits under the catalog's cache/, which is what
+    keeps the originals private, so these videos published with video_path null
+    and showed only their poster (player-api-spec.md section 9, P1).
+
+    A HARD LINK when the two share a filesystem - the same bytes, no space - and
+    a copy otherwise (a referenced catalog's originals on another disk). Either
+    way through a temporary name and a rename, like every other derivative.
+
+    Safe as a link only because nothing writes a derivative in place: every
+    writer (make_proxy, the refresh, the date mover) makes a new file and renames
+    it over the old name, which replaces the link and never touches the
+    original's bytes. Keep it that way.
+    """
+    try:
+        if os.path.exists(proxy_path) and os.path.samefile(proxy_path, original_path):
+            pass                                  # already linked (a re-run)
+        else:
+            os.makedirs(os.path.dirname(proxy_path), exist_ok=True)
+            temp_path = f'{proxy_path}.partial.{os.getpid()}'
+            if os.path.lexists(temp_path):
+                os.remove(temp_path)
+            try:
+                os.link(original_path, temp_path)
+                how = 'linked'
+            except OSError:
+                shutil.copyfile(original_path, temp_path)
+                how = 'copied'
+            os.replace(temp_path, proxy_path)
+            print(f'[video] {os.path.basename(original_path)} already plays as-is; '
+                  f'{how} in as {os.path.basename(proxy_path)}')
+    except OSError as exc:
+        print(f'[video] could not place {os.path.basename(original_path)} as its '
+              f'proxy: {exc}')
+        return None
+
+    width, height = r.get('width'), r.get('height')
+    if not (width and height):
+        # A transcode service older than this answer carries only the duration.
+        info = video_proxy.probe(proxy_path) if video_proxy.available() else None
+        if info:
+            width, height = info.get('width') or None, info.get('height') or None
+    return {'action': 'passthrough', 'path': proxy_path,
+            'name': os.path.basename(proxy_path),
+            'size': os.path.getsize(proxy_path),
+            'width': width, 'height': height,
+            'duration': r.get('duration') or None,
+            'characteristic': 'VIDEO PROXY MP4 720P'}
+
+
 def create_video_proxy(original_path, target_dir, creation_date=None, name_stem=None):
     """
     Make a video browser-playable, doing the least work that achieves it.
 
     Returns one of:
-        {'action': 'passthrough', 'duration': ...}     already playable, no file written
-        {'action': 'remux'|'transcode', 'path': ..., 'name': ..., 'size': ...,
-         'width': ..., 'height': ..., 'duration': ...,
+        {'action': 'passthrough'|'remux'|'transcode', 'path': ..., 'name': ...,
+         'size': ..., 'width': ..., 'height': ..., 'duration': ...,
          'characteristic': 'VIDEO PROXY MP4 720P'}
+        {'action': 'passthrough', 'duration': ...}     the original could not be
+                                                        placed in the cache (no path)
         None                                            ffmpeg missing, or failed
 
-    'duration' is in seconds and present in BOTH success shapes (video-page-spec.md
+    'passthrough' means the original already plays everywhere: it is hard-linked
+    (or copied) in as the proxy rather than re-encoded, so every video has a
+    playable file under cache/ (_link_playable_original).
+
+    'duration' is in seconds and present in every success shape (video-page-spec.md
     section 2.7). The decisions - passthrough, remux, transcode, the scale, 8-bit
     H.264 - are lib/video_proxy.py's, whether the transcode service makes the
     proxy or this process does.
@@ -1016,13 +1077,37 @@ def create_video_proxy(original_path, target_dir, creation_date=None, name_stem=
 
     def _shape(r):
         if r.get('action') == 'passthrough':
-            return {'action': 'passthrough', 'duration': r.get('duration') or None}
+            if os.path.splitext(original_path)[1].lower() \
+                    not in video_proxy.PASSTHROUGH_EXTENSIONS:
+                # Only a transcode service older than PASSTHROUGH_EXTENSIONS
+                # answers passthrough for a .mov. Remux it here instead, so the
+                # file named _proxy.mp4 really is one.
+                local = _make_proxy_here()
+                if local and local.get('action') not in (None, 'passthrough'):
+                    return _shape(local)
+                return {'action': 'passthrough', 'duration': r.get('duration') or None}
+            linked = _link_playable_original(original_path, proxy_path, r)
+            return linked or {'action': 'passthrough', 'duration': r.get('duration') or None}
         return {'action': r['action'], 'path': proxy_path, 'name': proxy_name,
                 'size': r.get('size') or os.path.getsize(proxy_path),
                 'width': r.get('width'), 'height': r.get('height'),
                 'duration': r.get('duration'),
                 'characteristic': 'VIDEO PROXY MP4 720P',
                 'encoder': r.get('encoder')}
+
+    def _make_proxy_here():
+        """make_proxy in this process: its raw result, or None without ffmpeg."""
+        if not _ffmpeg_available():
+            return None
+        os.makedirs(cache_dir, exist_ok=True)
+        # A temporary name: a killed ffmpeg otherwise leaves a truncated file
+        # that looks finished. The real extension stays LAST (ffmpeg picks its
+        # muxer from it); the pid keeps two concurrent runs from sharing it.
+        temp_path = os.path.join(cache_dir, f'{stem}_proxy.partial.{os.getpid()}.mp4')
+        return video_proxy.make_proxy(
+            original_path, proxy_path, temp_path, encoders=(video_proxy.SOFTWARE,),
+            crf=VIDEO_PROXY_CRF, preset=VIDEO_PROXY_PRESET, max_edge=VIDEO_PROXY_MAX_EDGE,
+            nice=VIDEO_FFMPEG_NICE, timeout_factor=6 if VIDEO_FFMPEG_NICE > 0 else 3)
 
     rel = _catalog_relative(target_dir, original_path, proxy_path)
     if rel:
@@ -1043,17 +1128,7 @@ def create_video_proxy(original_path, target_dir, creation_date=None, name_stem=
             print(f'[video] transcode service refused {os.path.basename(original_path)} '
                   f'(HTTP {status}: {body.get("error")}); making it here')
 
-    if not _ffmpeg_available():
-        return None
-    os.makedirs(cache_dir, exist_ok=True)
-    # A temporary name: a killed ffmpeg otherwise leaves a truncated file that
-    # looks finished. The real extension stays LAST (ffmpeg picks its muxer from
-    # it); the pid keeps two concurrent runs from sharing it.
-    temp_path = os.path.join(cache_dir, f'{stem}_proxy.partial.{os.getpid()}.mp4')
-    result = video_proxy.make_proxy(
-        original_path, proxy_path, temp_path, encoders=(video_proxy.SOFTWARE,),
-        crf=VIDEO_PROXY_CRF, preset=VIDEO_PROXY_PRESET, max_edge=VIDEO_PROXY_MAX_EDGE,
-        nice=VIDEO_FFMPEG_NICE, timeout_factor=6 if VIDEO_FFMPEG_NICE > 0 else 3)
+    result = _make_proxy_here()
     if not result or result.get('action') is None:
         return None
     return _shape(result)
@@ -1467,7 +1542,13 @@ def resolve_master_datetime(file_path, exif_data=None, source_dir=None,
     # The docstring promised these two tiers and the code went straight from
     # Tier 1 to Tier 4, so a directory date only ever survived via the fast path
     # at the top.
-    if precomputed_datetime is not None and _is_valid_year(precomputed_datetime.year):
+    #
+    # Except a hint of 'filesystem': then precomputed_datetime is only the
+    # file's own timestamp, and labelling it 'directory' hid every such guess -
+    # a whole Apple Photos export dated the day it was copied, recorded as if
+    # its folders had said so. Tier 4 below gives it its true label.
+    if (precomputed_datetime is not None and date_source_hint != 'filesystem'
+            and _is_valid_year(precomputed_datetime.year)):
         label = date_source_hint if date_source_hint in ('directory', 'filename') else 'directory'
         return precomputed_datetime.strftime('%Y-%m-%dT%H:%M:%S'), label
 

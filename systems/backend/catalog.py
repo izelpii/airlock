@@ -3,7 +3,7 @@ import os
 import json as _json
 from typing import Optional, List, Dict, Any
 from datetime import datetime
-from media_types import VIDEO_EXTENSIONS
+from media_types import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from file_manager import (
     FileManager, FileWriteStrategy, LocalCopyStrategy, SCPStrategy,
     FTPStrategy, BoxStrategy, S3Strategy
@@ -1193,15 +1193,14 @@ class Catalog:
         Returns:
             str: File type category ('Images', 'Videos', or 'Others')
         """
-        # Define file extensions for each category
-        image_extensions = {
-            '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif',
-            '.webp', '.svg', '.ico', '.heic', '.heif', '.raw', '.cr2',
-            '.cr3', '.nef', '.arw', '.dng'
-        }
-        
-        # Shared with the ingestion workflows via media_types, so a file filed
-        # under Videos/ is always one the workflows will make playable.
+        # Both from media_types. A private list here filed every Fujifilm,
+        # Olympus and Panasonic RAW under Others/ while the import rendered it
+        # as a photo (fix-raw-import-spec.md). Every RAW format is a photo.
+        # .svg and .ico, which the old list filed under Images/ and nothing ever
+        # rendered, go to Others/ (spec D3); existing files stay where they are.
+        image_extensions = IMAGE_EXTENSIONS
+        # Shared with the ingestion workflows, so a file filed under Videos/ is
+        # always one the workflows will make playable.
         video_extensions = VIDEO_EXTENSIONS
         
         # Get file extension (lowercase for case-insensitive comparison)

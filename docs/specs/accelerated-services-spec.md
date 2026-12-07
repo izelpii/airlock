@@ -429,6 +429,13 @@ thing, validates its inputs, and is started, stopped and health-checked like eve
    Firefox and Chrome cannot play (found on oldserver: iPhone HDR footage). Every encoder now writes
    8-bit `yuv420p`; the 10-bit proxies already made need rebuilding.
 
+   8 bits were not the whole of it (v6.9.1, 2026-11-12). The 8-bit proxies of HDR sources kept
+   the source's BT.2020/HLG labels: right in a browser, which ignores them, blown out on Apple
+   TV, which obeys them. An HDR source is now tone-mapped to SDR BT.709 and labelled so
+   (`video_proxy.sdr_filter`, `SDR_TAGS`), on every encoder path; VA-API converts on the CPU and
+   uploads the finished frames. `migrate_add_video_proxies.py --refresh-proxies` rebuilds every
+   proxy still labelled HDR.
+
 ## 10. Checklist
 
 ```

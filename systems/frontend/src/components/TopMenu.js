@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   CHeader,
@@ -12,6 +12,7 @@ import {
   cilSettings,
   cilMenu,
   cilAccountLogout,
+  cilCloudUpload,
 } from '@coreui/icons';
 import CatalogSelector from './CatalogSelector';
 import { useAuth } from '../context/AuthContext';
@@ -19,9 +20,16 @@ import UserAvatar from './UserAvatar';
 import AlertsBell from './AlertsBell';
 import VersionBadge from './VersionBadge';
 import { assetUrl } from '../config';
+import { useCatalog } from '../context/CatalogContext';
+import uploader from '../services/uploader';
 
 const TopMenu = ({ sidebarVisible, setSidebarVisible }) => {
   const navigate = useNavigate();
+  const { activeCatalog } = useCatalog();
+  // While this browser is uploading, the link shows how far it has got, so an
+  // upload running behind another page is never invisible (upload-spec 10.2).
+  const [upload, setUpload] = useState({ sending: false, percent: 0 });
+  useEffect(() => uploader.subscribe((s) => setUpload({ sending: s.sending, percent: s.percent })), []);
 
   const handleUserSettingsClick = (e) => {
     e.preventDefault();
@@ -105,6 +113,21 @@ const TopMenu = ({ sidebarVisible, setSidebarVisible }) => {
             </form>
           )}
           <CatalogSelector />
+          {/* Upload: an icon, like its neighbours, beside notifications. It
+              goes to the open catalog's Upload tab, so it is hidden with no
+              catalog open (the tab exists only for the open one) and for a
+              viewer, who cannot upload. The percentage appears beside it while
+              files are being sent. */}
+          {activeCatalog && activeCatalog.role !== 'viewer' && (
+            <CNavItem>
+              <CNavLink href="/catalogs?tab=upload" className="top-menu-icon" data-testid="top-menu-upload"
+                        title="Upload" aria-label="Upload"
+                        onClick={(e) => { e.preventDefault(); navigate('/catalogs?tab=upload'); }}>
+                <CIcon icon={cilCloudUpload} size="lg" />
+                {upload.sending && <span className="top-menu-upload-pct">{upload.percent}%</span>}
+              </CNavLink>
+            </CNavItem>
+          )}
           <AlertsBell />
           <CNavItem>
             <CNavLink

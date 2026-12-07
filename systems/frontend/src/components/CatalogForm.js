@@ -16,8 +16,9 @@ import {
   CSpinner,
   CAlert,
 } from '@coreui/react';
-import { catalogAPI } from '../services/api';
+import { catalogAPI, similarAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { AI_TAG_MODES, AI_TAGS_HELP } from '../utils/aiTags';
 
 // Mirrors systems/backend/slugs.py, so the value shown while typing is the one
 // the backend would derive if the field were left empty. Kept deliberately
@@ -76,6 +77,9 @@ const CatalogForm = ({ visible, onClose, catalog, onSuccess }) => {
     // turn off here. The default is applied by the backend too, for anything
     // that creates a catalog without going through this form.
     pets_enabled: true,
+    // Reverse image search (reverseImageSearch-spec.md section 10): on for a
+    // new catalog, like pets.
+    image_search_enabled: true,
     image_rungs: [],
     ingest_mode: 'copy',
     source_root: '',
@@ -98,6 +102,7 @@ const CatalogForm = ({ visible, onClose, catalog, onSuccess }) => {
     s3_aws_secret_access_key: '',
     s3_region_name: '',
   });
+  const [indexNote, setIndexNote] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   // How the catalog handles files is fixed once it has imported anything. The
@@ -132,6 +137,10 @@ const CatalogForm = ({ visible, onClose, catalog, onSuccess }) => {
         // property, and reading absence as "on" here would show a switch that
         // disagrees with what the catalog actually does.
         pets_enabled: !!catalog.pets_enabled,
+        // Absent means off, as for pets.
+        image_search_enabled: !!catalog.image_search_enabled,
+        // Editing only: a new catalog has nobody tagged, so nothing to guess.
+        ai_tags_mode: catalog.ai_tags_mode || 'off',
         image_rungs: catalog.image_rungs || [],
         ingest_mode: catalog.ingest_mode || 'copy',
         source_root: catalog.source_root || '',
@@ -163,6 +172,7 @@ const CatalogForm = ({ visible, onClose, catalog, onSuccess }) => {
         file_strategy: 'local',
         similarity_metric: 'cosine',
         pets_enabled: true,
+        image_search_enabled: true,
         image_rungs: [],
         ingest_mode: 'copy',
         source_root: '',
@@ -233,6 +243,18 @@ const CatalogForm = ({ visible, onClose, catalog, onSuccess }) => {
   const systemNameError = formData.system_name
     ? systemNameComplaint(formData.system_name)
     : null;
+
+  const deleteIndex = async () => {
+    if (!window.confirm('Delete the reverse image search index for this catalog?\n\n'
+      + 'Your photos are not touched. If the search stays on, the index is built '
+      + 'again from the start, which takes about a night per 300,000 photos.')) return;
+    try {
+      await similarAPI.deleteIndex(catalog.id);
+      setIndexNote('Index deleted.');
+    } catch (err) {
+      setIndexNote(err.response?.data?.error || 'Could not delete the index.');
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -731,6 +753,51 @@ const CatalogForm = ({ visible, onClose, catalog, onSuccess }) => {
                   + 'in it and no pet model is loaded at all.'}
             </small>
           </div>
+
+          {/* Reverse image search (reverseImageSearch-spec.md section 9.7). */}
+          <div className="mb-3">
+            <CFormLabel>Reverse image search</CFormLabel>
+            <CFormSwitch
+              id="image_search_enabled"
+              name="image_search_enabled"
+              label={formData.image_search_enabled
+                ? 'Index this catalog for reverse image search'
+                : 'Do not index this catalog for reverse image search'}
+              checked={!!formData.image_search_enabled}
+              onChange={(e) => setFormData((prev) => ({
+                ...prev, image_search_enabled: e.target.checked,
+              }))}
+            />
+            <small className="text-muted d-block">
+              Index every photo so you can find photos that look like a picture.
+              Indexing takes about a night per 300,000 photos.
+              {catalog ? ' Turning it off keeps the index; delete it to get the space back.' : ''}
+            </small>
+            {catalog?.id && (
+              <div className="mt-1 d-flex align-items-center gap-2">
+                <CButton type="button" size="sm" color="danger" variant="outline"
+                         onClick={deleteIndex}>
+                  Delete the index
+                </CButton>
+                {indexNote && <small className="text-muted" data-testid="index-note">{indexNote}</small>}
+              </div>
+            )}
+          </div>
+
+          {/* AI face tags (ai-face-tags-spec.md 9.5): only for an existing
+              catalog - the guesses are built from the people tagged in it. */}
+          {catalog?.id && (
+            <div className="mb-3">
+              <CFormLabel htmlFor="ai_tags_mode">AI face tags</CFormLabel>
+              <CFormSelect id="ai_tags_mode" value={formData.ai_tags_mode || 'off'}
+                           onChange={(e) => setFormData((prev) => ({ ...prev, ai_tags_mode: e.target.value }))}>
+                {AI_TAG_MODES.map(([value, text]) => (
+                  <option key={value} value={value}>{text}</option>
+                ))}
+              </CFormSelect>
+              <small className="text-muted d-block">{AI_TAGS_HELP}</small>
+            </div>
+          )}
 
           <div className="mb-3">
             <CFormLabel>Image sizes</CFormLabel>

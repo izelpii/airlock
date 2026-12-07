@@ -154,6 +154,18 @@ docker compose cp animal_clip_vit_b32.onnx pets:/app/weights/
 docker compose restart pets
 ```
 
+### Reverse image search
+
+The image model is Meta's DINOv2 ViT-S/14 (Apache 2.0). It is exported once
+from PyTorch with `tools/export_image_model.py` in the repository, which writes
+`dinov2_vits14.onnx` (88 MB) and `dinov2_vits14.json`. Copy both in with:
+
+```bash
+docker compose cp dinov2_vits14.onnx clip:/app/weights/
+docker compose cp dinov2_vits14.json clip:/app/weights/
+docker compose restart clip
+```
+
 ### Podman
 
 Podman works, best-effort:

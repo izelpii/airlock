@@ -52,8 +52,26 @@ METRICS = {'cosine': 'distance', 'contextual': 'contextual_distance'}
 FULL_REBUILD = -1     # sentinel face_id in the dirty table: recompute everything
 INLINE_MAX = 5000     # a request drains this many faces itself (~0.3 s)
 FULL_AT = 50000       # past this many dirty faces, walk all faces in ranges
-BATCH = 2000          # faces per transaction when draining one at a time
-RANGE = 20000         # face ids per transaction in a full rebuild
+BATCH = 1000          # faces per transaction when draining one at a time
+SMALL_CATALOG = 20000 # a catalog this small has its full build done inline
+
+# A full rebuild holds the write lock one range at a time, and every other
+# writer - naming a face in Identify people above all - waits behind it. On
+# `family` (v6.16.2) a fixed 20,000-id range took ~50 s with the disk busy,
+# past the 30 s other writers wait, so assigning a face failed with "database
+# is locked" for the whole rebuild. Now the range sizes itself to hold the
+# lock for about TXN_TARGET seconds: halved after a slow range, doubled after
+# a quick one.
+RANGE = 2000          # face ids in the first range of a full rebuild
+RANGE_MIN = 250
+RANGE_MAX = 20000
+TXN_TARGET = 2.0      # seconds a rebuild range should hold the write lock
+# The background drain sleeps this long between transactions. SQLite's busy
+# handler retries every 100 ms at most, so a gap shorter than that can be
+# missed by a writer that is waiting.
+BACKGROUND_PAUSE = 0.25
+
+_clock = time.monotonic
 
 # Scripts that rewrite scores wholesale. Draining while one runs is wasted work.
 SCORING_SCRIPTS = ('ai_face_recognition_workflow.py',
@@ -227,18 +245,21 @@ def _max_face_id(conn):
 
 def _full_rebuild(conn, pause=0.0):
     """
-    Recompute every face, RANGE ids per transaction, so a writer elsewhere -
-    an import, a workflow - waits at most one range. A face dirtied after its
-    range was done stays dirty, which is correct. The sentinel goes last, so an
+    Recompute every face, one range of ids per transaction, so a writer
+    elsewhere - a face being named, an import, a workflow - waits at most one
+    range, about TXN_TARGET seconds (see RANGE). A face dirtied after its range
+    was done stays dirty, which is correct. The sentinel goes last, so an
     interrupted rebuild starts again.
     """
     conn.execute('INSERT OR IGNORE INTO face_best_match_dirty VALUES (?)', (FULL_REBUILD,))
     conn.commit()
     hi = _max_face_id(conn)
     lo = 1
+    step = RANGE
     while lo <= hi:
-        top = lo + RANGE - 1
+        top = lo + step - 1
         conn.execute('BEGIN IMMEDIATE')
+        started = _clock()
         try:
             _recompute(conn, '{f} BETWEEN ? AND ?', (lo, top))
             conn.execute('DELETE FROM face_best_match_dirty WHERE face_id BETWEEN ? AND ?',
@@ -247,6 +268,11 @@ def _full_rebuild(conn, pause=0.0):
         except Exception:
             conn.rollback()
             raise
+        took = _clock() - started
+        if took > TXN_TARGET:
+            step = max(RANGE_MIN, step // 2)
+        elif took < TXN_TARGET / 4:
+            step = min(RANGE_MAX, step * 2)
         lo = top + 1
         if pause:
             time.sleep(pause)
@@ -298,8 +324,10 @@ def _background(db_path):
         conn = sqlite3.connect(db_path, timeout=60)
         try:
             started = time.time()
-            left = drain(conn, pause=0.05)
-            _LOG.info('face_best_match: drained %s in %.1f s (%d left)',
+            left = drain(conn, pause=BACKGROUND_PAUSE)
+            # WARNING, not INFO: only warnings reach the backend's log, and how
+            # long a drain held the catalog is what a slow Identify people needs.
+            _LOG.warning('face_best_match: drained %s in %.1f s (%d left)',
                       db_path, time.time() - started, left)
         finally:
             conn.close()
@@ -322,7 +350,7 @@ def ensure_fresh(conn, db_path):
     n, full = pending(conn)
     if not n:
         return True
-    if full and _max_face_id(conn) <= RANGE:
+    if full and _max_face_id(conn) <= SMALL_CATALOG:
         # A small catalog's full build is one range: cheaper than a thread.
         try:
             return drain(conn) == 0

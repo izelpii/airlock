@@ -1028,6 +1028,7 @@ def detect_faces_for_image(catalog_db_path: str, file_id: int, file_path: str,
         cursor.execute('''
             SELECT x, y, w, h
             FROM face_detections
+            -- 'Auto-Confirmed' is no longer written (ai-face-tags-spec.md 10)
             WHERE file_id = ? AND source IN ('Manual', 'Auto-Confirmed')
         ''', (file_id,))
         existing_manual_faces = [dict(row) for row in cursor.fetchall()]

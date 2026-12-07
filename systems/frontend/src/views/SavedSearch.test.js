@@ -27,6 +27,12 @@ jest.mock('../services/api', () => ({
     removeFiles: () => Promise.resolve({ data: { removed: 0 } }),
     update: () => Promise.resolve({}),
     remove: () => Promise.resolve({}),
+    toAlbum: (c, id, body) => {
+      mockState.toAlbum = { c, id, body };
+      return mockState.toAlbumError
+        ? Promise.reject({ response: { data: { error: mockState.toAlbumError } } })
+        : Promise.resolve({ data: { album: { id: 41, name: body.name } } });
+    },
   },
   photoAPI: {
     latestDateBatchForSavedSearch: () => (mockState.latest
@@ -43,7 +49,10 @@ jest.mock('../services/socket', () => ({
 jest.mock('../context/CatalogContext', () => ({
   useCatalog: () => ({ activeCatalog: mockState.catalog }),
 }));
-jest.mock('./SavedSearches', () => ({ describeQuery: (q) => q }));
+jest.mock('./SavedSearches', () => ({
+  describeQuery: (q) => q,
+  rerunTarget: jest.requireActual('./SavedSearches').rerunTarget,
+}));
 
 let container;
 let root;
@@ -62,7 +71,10 @@ async function open() {
   await act(async () => {
     root.render(
       <MemoryRouter initialEntries={['/saved-searches/3']}>
-        <Routes><Route path="/saved-searches/:id" element={<SavedSearch />} /></Routes>
+        <Routes>
+          <Route path="/saved-searches/:id" element={<SavedSearch />} />
+          <Route path="/albums" element={<div data-testid="albums-page" />} />
+        </Routes>
       </MemoryRouter>,
     );
   });
@@ -157,4 +169,41 @@ it('shows nothing for a batch that finished long ago', async () => {
   mockState.latest = { id: 4, status: 'completed', finished_at: '2026-01-01 10:00:00' };
   await open();
   expect(container.querySelector('[data-testid="date-batch-banner"]')).toBeNull();
+});
+
+// ── Operations > Make an album ───────────────────────────────────────────────
+
+const inDocument = (selector, re) => [...document.querySelectorAll(selector)]
+  .find((el) => re.test(el.textContent.trim()));
+
+async function openMakeAlbum() {
+  await act(async () => { buttonNamed(/^Operations$/).click(); });
+  await act(async () => { inDocument('a, button', /^Make an album/).click(); });
+  await settle();
+}
+
+it('makes the saved search an album, named after it, then goes to Albums', async () => {
+  mockState.search.note = 'Dates to check';
+  await open();
+  await openMakeAlbum();
+  const name = document.getElementById('album-name');
+  expect(name.value).toBe('To fix');
+  expect(document.getElementById('album-description').value).toBe('Dates to check');
+  expect(document.body.textContent).toContain('The saved search is then removed.');
+  expect(document.body.textContent).toContain('62 photos and videos');
+
+  await act(async () => { inDocument('button', /^Make album$/).click(); });
+  await settle();
+  expect(mockState.toAlbum).toEqual({ c: 7, id: '3', body: { name: 'To fix', description: 'Dates to check' } });
+  expect(container.querySelector('[data-testid="albums-page"]')).not.toBeNull();
+});
+
+it('stays on the saved search and says why when the album cannot be made', async () => {
+  mockState.toAlbumError = 'None of its photos or videos is still in the catalog';
+  await open();
+  await openMakeAlbum();
+  await act(async () => { inDocument('button', /^Make album$/).click(); });
+  await settle();
+  expect(document.body.textContent).toContain('None of its photos or videos is still in the catalog');
+  expect(container.querySelector('[data-testid="albums-page"]')).toBeNull();
 });

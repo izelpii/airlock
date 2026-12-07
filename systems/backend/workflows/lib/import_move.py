@@ -603,11 +603,17 @@ class MoveMode:
         self._touch(path)
         return dest, None
 
-    def _duplicate_moved_op(self, file_id, path, sha, existing_name, removed, size=None):
-        """(the DUPS move, the file_operations row) for one duplicate."""
+    def _duplicate_moved_op(self, file_id, path, sha, existing_name, removed, size=None,
+                            reason=None):
+        """
+        (the DUPS move, the file_operations row) for one duplicate. `reason`
+        replaces the usual wording - a file a catalog transfer moved away has no
+        row to be a duplicate of (catalog-transfer-spec.md section 8.5).
+        """
         dest, err = self._move_to_dups(path)
-        reason = (f'removed from the catalog: {existing_name}' if removed
-                  else f'duplicate of {existing_name}')
+        if not reason:
+            reason = (f'removed from the catalog: {existing_name}' if removed
+                      else f'duplicate of {existing_name}')
         if sha:
             reason += f'; SHA256: {sha}'
         if dest is None:

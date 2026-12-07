@@ -4,7 +4,9 @@ import CIcon from '@coreui/icons-react';
 // `badge` it imports for itself - which is what keeps this component ignorant
 // of whether it is showing a proposal or a named location.
 import { cilMap, cilImage } from '@coreui/icons';
+import { CButton } from '@coreui/react';
 import { galleryThumbUrl, GALLERY_THUMB_SIZE } from '../config';
+import { CardHead, cardChromeStyle } from './CardChrome';
 
 // ─── One card for a location, proposed or named ───────────────────────────────
 // documentation/specs/location-spec.md section 8.1.
@@ -29,18 +31,19 @@ const CARD_WIDTH = Math.round(GALLERY_THUMB_SIZE * 2 / 3);   // 213
 // guessed, because Face clips what does not fit and the first thing to go would
 // be the Actions row - buttons that are simply not there:
 //
-//   header         ~46  (two lines of text, 8px padding each side)
+//   header         ~86  (CardChrome's head: the LOCATION pill, the name, and
+//                        a line for the subtitle or badge)
 //   cover          213  (CARD_WIDTH, square)
 //   coordinates     26  (front only, under the map)
 //   figures         48
 //   actions         42
-//   borders          3
+//   borders          6  (the 4px colour strip on top)
 //                 ----
-//                  378
+//                  421
 //
 // Erring high on purpose: a card a few pixels taller than its contents leaves a
 // thin gap, and one a few pixels shorter loses a button.
-const CARD_HEIGHT = CARD_WIDTH + 170;   // 383
+const CARD_HEIGHT = CARD_WIDTH + 212;   // 425
 
 const count = (n) => (n == null ? '—' : Number(n).toLocaleString());
 
@@ -70,60 +73,43 @@ const Face = ({ children, back = false }) => (
     transform: back ? 'rotateY(180deg)' : 'none',
   }}>
     <div style={{
-      height: '100%', background: '#fff', border: '1px solid #e0e0e0',
-      // Square at the top, round at the bottom.
-      borderRadius: '0 0 10px 10px', overflow: 'hidden', display: 'flex',
-      flexDirection: 'column',
-      boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
+      height: '100%', background: '#fff', display: 'flex', flexDirection: 'column',
+      ...cardChromeStyle('location'),
     }}>
       {children}
     </div>
   </div>
 );
 
+// CardChrome's head, compact: the LOCATION pill, the name, and under it the
+// subtitle and any badge - a line of their own, not chips beside a name that is
+// already short enough to be eliding.
+//
+// Show Map / Show Photo is the one control, on both faces. Disabled rather than
+// hidden when there is no coordinate: a button that comes and goes is harder to
+// find than one that explains itself. The icon names what pressing it WILL
+// show, not what is showing.
 const Header = ({ title, subtitle, badge, flipped, onFlip, hasMap }) => (
-  <div style={{
-    display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px',
-    borderBottom: '1px solid #eee', flexShrink: 0,
-  }}>
-    <div style={{ flex: 1, minWidth: 0 }}>
-      <div style={{
-        fontWeight: 600, fontSize: '0.86rem', whiteSpace: 'nowrap',
-        overflow: 'hidden', textOverflow: 'ellipsis', color: '#212121',
-      }} title={title}>
-        {title}
-      </div>
-      {subtitle && (
-        <div style={{ fontSize: '0.7rem', color: '#888', whiteSpace: 'nowrap',
-                      overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {subtitle}
-        </div>
+  <div style={{ borderBottom: '1px solid #eee', flexShrink: 0 }}>
+    <CardHead
+      compact
+      kind="location"
+      title={title}
+      actions={(
+        <CButton color="secondary" variant="ghost" size="sm" disabled={!hasMap}
+                 title={!hasMap ? 'No coordinates, so there is no map - this is its photo'
+                                : flipped ? 'Show the map' : 'Show a photo'}
+                 onClick={(e) => { e.stopPropagation(); onFlip(); }}>
+          <CIcon icon={flipped ? cilMap : cilImage} />
+        </CButton>
       )}
-      {/* A line of its own under the name, not a chip beside it. Beside it, a
-          badge competes with the name for a width that is already short enough
-          to be eliding - the Event cards put theirs on its own line for the
-          same reason. */}
-      {badge && <div style={{ marginTop: 4 }}>{badge}</div>}
-    </div>
-    {/* Show Map / Show Photo, the one control on both faces. Disabled rather
-        than hidden when there is no coordinate: a button that comes and goes
-        is harder to find than one that explains itself. */}
-    <button
-      onClick={(e) => { e.stopPropagation(); onFlip(); }}
-      disabled={!hasMap}
-      title={!hasMap ? 'No coordinates, so there is no map - this is its photo'
-                     : flipped ? 'Show the map' : 'Show a photo'}
-      style={{
-        background: 'none', border: '1px solid #e0e0e0', borderRadius: 4,
-        padding: '3px 6px', cursor: hasMap ? 'pointer' : 'not-allowed',
-        opacity: hasMap ? 1 : 0.4, flexShrink: 0, lineHeight: 1,
-      }}
-    >
-      {/* The icon names what pressing it WILL show, not what is showing: the
-          front is the map now, so the button offers a photo. */}
-      <CIcon icon={flipped ? cilMap : cilImage}
-             style={{ width: 14, height: 14, color: '#555' }} />
-    </button>
+      meta={(subtitle || badge) ? (
+        <>
+          {subtitle && <span className="text-truncate me-1">{subtitle}</span>}
+          {badge}
+        </>
+      ) : <span>&nbsp;</span>}
+    />
   </div>
 );
 
@@ -169,7 +155,8 @@ const Figures = ({ left, leftLabel, right, rightLabel }) => (
 // now, so a button inside it has to stop the event or confirming would also
 // navigate away from the thing being confirmed.
 const Actions = ({ children }) => (
-  <div style={{ padding: '8px 10px', borderTop: '1px solid #f0f0f0',
+  <div className="card-compact-actions"
+       style={{ padding: '8px 10px', borderTop: '1px solid #f0f0f0',
                 display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap',
                 justifyContent: 'flex-end', marginTop: 'auto' }}
        onClick={(e) => e.stopPropagation()}>

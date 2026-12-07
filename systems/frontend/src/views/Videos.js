@@ -11,12 +11,14 @@ import {
   cilVideo, cilSearch,
 } from '@coreui/icons';
 import { videoAPI, photoAPI } from '../services/api';
+import DateFlag from '../components/DateFlag';
 import { useCatalog } from '../context/CatalogContext';
 import { groupByYearMonthDay, MONTH_NAMES, itemsInScope } from '../utils/dateGrouping';
 import { getTimezoneOptions, getBrowserTimezone } from '../utils/timezones';
 import { API_HOST, galleryThumbUrl } from '../config';
 import { Filmstrip } from '../components/Filmstrip';
 import CatalogFileCard from '../components/CatalogFileCard';
+import AddToAlbumCard from '../components/AddToAlbumCard';
 import { describeRebuildOf } from '../utils/eventsRebuild';
 
 // ─── Videos ───────────────────────────────────────────────────────────────────
@@ -395,6 +397,8 @@ const Videos = () => {
         ...selected,
         master_datetime: res.data.master_datetime,
         master_datetime_source: res.data.master_datetime_source,
+        // Saving a date clears "date is wrong" on the server (date_flags.py).
+        date_invalid: false,
         file_name: res.data.new_file_name ?? selected.file_name,
       };
       setVideos((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
@@ -597,6 +601,15 @@ const Videos = () => {
         <CRow className="g-3">
           {/* ── Left: the editable metadata, as Photos has it ── */}
           <CCol md={2} className="d-flex flex-column gap-3">
+            {/* Reverse image search by this video's poster frame
+                (reverseImageSearch-spec.md section 9.4). */}
+            {activeCatalog.image_search_enabled && selected && (
+              <CButton size="sm" color="primary" variant="outline" data-testid="find-similar"
+                       title="Find photos and videos that look like this video's poster frame"
+                       onClick={() => navigate(`/search/image?file=${selected.id}`)}>
+                Find similar
+              </CButton>
+            )}
             <CCard>
               <CCardHeader className="py-2 d-flex justify-content-between align-items-center">
                 <div className="d-flex align-items-center">
@@ -649,10 +662,17 @@ const Videos = () => {
                 ) : (
                   <>
                     <Field label="Taken">{formatDateTime(selected?.master_datetime)}</Field>
-                    {selected?.master_datetime_source && (
-                      <CBadge color="light" className="text-dark" style={{ fontSize: '0.68rem' }}>
-                        from {selected.master_datetime_source}
-                      </CBadge>
+                    {selected && (
+                      <DateFlag
+                        fileId={selected.id}
+                        invalid={selected.date_invalid}
+                        source={selected.master_datetime_source}
+                        onChange={(next) => {
+                          setSelected((prev) => (prev ? { ...prev, date_invalid: next } : prev));
+                          setVideos((prev) => prev.map((v) => (
+                            v.id === selected.id ? { ...v, date_invalid: next } : v)));
+                        }}
+                      />
                     )}
                   </>
                 )}
@@ -699,6 +719,12 @@ const Videos = () => {
                 )}
               </CCardBody>
             </CCard>
+
+            {/* ── Add to album ── the same card as on Photos: a video goes
+                into an album's section exactly as a photo does. */}
+            {selected && !videoDetail?.removed_at && (
+              <AddToAlbumCard catalogId={activeCatalog.id} fileId={selected.id} />
+            )}
 
             <CCard>
               <CCardHeader className="py-2 d-flex justify-content-between align-items-center">

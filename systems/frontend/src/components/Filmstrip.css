@@ -1,0 +1,36 @@
+/* The filmstrip's horizontal scrollbar, always visible.
+
+   macOS draws overlay scrollbars that hide until the strip is scrolled, so a
+   strip of thumbnails wider than the page gave no sign there was more to the
+   side. A styled ::-webkit-scrollbar is a classic one that stays drawn
+   (Chrome, Safari, Edge). It only appears when the strip overflows, because
+   the strip is overflow-x: auto.
+
+   No scrollbar-width here: Chrome ignores ::-webkit-scrollbar on an element
+   that sets it. Firefox has no way to override the system's overlay setting;
+   it gets the thin bar. */
+
+.airlock-filmstrip::-webkit-scrollbar {
+  height: 10px;
+}
+
+.airlock-filmstrip::-webkit-scrollbar-track {
+  background: #eef0f2;
+  border-radius: 5px;
+}
+
+.airlock-filmstrip::-webkit-scrollbar-thumb {
+  background: #a9b0b7;
+  border-radius: 5px;
+  border: 2px solid #eef0f2;
+}
+
+.airlock-filmstrip::-webkit-scrollbar-thumb:hover {
+  background: #868e96;
+}
+
+@supports (-moz-appearance: none) {
+  .airlock-filmstrip {
+    scrollbar-width: thin;
+  }
+}

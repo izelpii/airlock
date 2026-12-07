@@ -300,3 +300,95 @@ def test_runtime_rows_are_seeded_even_though_the_schema_is_memoised(
     finally:
         after.close()
     assert names == ['Family', 'Other'], names
+
+
+# ── The calendar is cached until something it counts changes ────────────────
+
+def _db(catalog):
+    return sqlite3.connect(os.path.join(catalog.target_directory,
+                                        'workflow_results.db'))
+
+
+def _generation(catalog):
+    c = _db(catalog)
+    try:
+        return c.execute('SELECT n FROM photo_calendar_generation').fetchone()[0]
+    finally:
+        c.close()
+
+
+def test_a_repeat_visit_is_served_from_the_cache(client, catalog, app_module):
+    """
+    The calendar is a full pass over file_contents - 0.65 s on homeserver's
+    383,000-file catalog - and the Photos page asks for it on every visit.
+    """
+    _add(catalog, 'a.jpg', '2024-03-05 10:00:00')
+    assert _cal(client, catalog) == {(2024, 3, 5): 1}
+    db_path = os.path.join(catalog.target_directory, 'workflow_results.db')
+    key, _ = app_module._PHOTO_CALENDAR_CACHE[db_path]
+
+    # Swap in a body the database could never produce: if the second visit
+    # returns it, the query did not run.
+    app_module._PHOTO_CALENDAR_CACHE[db_path] = (key, '{"days":[[1999,1,1,42]]}')
+    assert _cal(client, catalog) == {(1999, 1, 1): 42}
+
+
+def test_a_new_photo_shows_at_once(client, catalog):
+    _add(catalog, 'a.jpg', '2024-03-05 10:00:00')
+    assert _cal(client, catalog) == {(2024, 3, 5): 1}
+    _add(catalog, 'b.jpg', '2024-03-06 10:00:00')   # as a workflow would
+    assert _cal(client, catalog) == {(2024, 3, 5): 1, (2024, 3, 6): 1}
+
+
+def test_a_redated_removed_or_deleted_photo_shows_at_once(client, catalog):
+    a = _add(catalog, 'a.jpg', '2024-03-05 10:00:00')
+    b = _add(catalog, 'b.jpg', '2024-03-05 11:00:00')
+    c = _add(catalog, 'c.jpg', '2024-03-05 12:00:00')
+    assert _cal(client, catalog) == {(2024, 3, 5): 3}
+
+    conn = _db(catalog)
+    conn.execute("UPDATE file_contents SET master_datetime = '2010-01-01 09:00:00' "
+                 "WHERE id = ?", (a,))
+    conn.commit()
+    assert _cal(client, catalog) == {(2024, 3, 5): 2, (2010, 1, 1): 1}
+
+    conn.execute("UPDATE file_contents SET removed_at = '2026-01-01' WHERE id = ?", (b,))
+    conn.commit()
+    assert _cal(client, catalog) == {(2024, 3, 5): 1, (2010, 1, 1): 1}
+
+    conn.execute('DELETE FROM file_contents WHERE id = ?', (c,))
+    conn.commit()
+    conn.close()
+    assert _cal(client, catalog) == {(2010, 1, 1): 1}
+
+
+def test_grouping_two_photos_shows_at_once(client, catalog):
+    jpg = _add(catalog, 'pair.jpg', '2019-05-05 10:00:00')
+    raw = _add(catalog, 'pair.cr3', '2019-05-05 10:00:00', file_type='.cr3')
+    assert _cal(client, catalog) == {(2019, 5, 5): 2}
+
+    conn = _db(catalog)
+    conn.execute('INSERT INTO image_groups (id, primary_file_id) VALUES (1, ?)', (jpg,))
+    conn.execute('UPDATE file_contents SET image_group_id = 1 WHERE id IN (?, ?)',
+                 (jpg, raw))
+    conn.commit()
+    conn.close()
+    assert _cal(client, catalog) == {(2019, 5, 5): 1}
+
+
+def test_unrelated_writes_keep_the_cache(client, catalog):
+    """
+    Workflows write to file_contents all day - face scans, hashes. Those must
+    not throw the cache away, or it would almost never be used.
+    """
+    a = _add(catalog, 'a.jpg', '2024-03-05 10:00:00')
+    before = _generation(catalog)
+    conn = _db(catalog)
+    conn.execute("UPDATE file_contents SET file_size = 123, "
+                 "sha256_hash = 'x' WHERE id = ?", (a,))
+    # Setting a counted column to the value it already has is not a change.
+    conn.execute('UPDATE file_contents SET master_datetime = master_datetime, '
+                 'removed_at = removed_at WHERE id = ?', (a,))
+    conn.commit()
+    conn.close()
+    assert _generation(catalog) == before

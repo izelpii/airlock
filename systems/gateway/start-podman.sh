@@ -27,7 +27,30 @@ TLS_PORT="${TLS_PORT:-443}"
 # which is unreachable from this container - nginx round-robined across both,
 # and every request sent to 10.0.2.2 failed with "Network unreachable" before
 # being retried on the right one (246 in a day on homeserver, 2026-10-19).
-UPSTREAM_HOST="${UPSTREAM_HOST:-airlock-host}"
+#
+# GATEWAY_NETWORK=host (the default on Linux) runs the gateway in the host's
+# own network instead, and it reaches the services on 127.0.0.1. The reason is
+# speed: on homeserver (podman 3.4, slirp4netns) a response crossing from one
+# rootless container's user-space network into another stalled for a fixed
+# ~5 s whenever it was larger than about 64 KB - the Photos calendar (92 KB)
+# took 6 s for 1 s of work, and the same 2 MB file took 0.002 s fetched on the
+# host and 5.0-5.6 s fetched from a slirp4netns container (2026-12-02). With
+# the host network the response crosses one user-space hop, not two.
+#
+# Not on macOS: there the containers run inside podman's Linux VM, and only
+# PUBLISHED ports are forwarded from the Mac to it, so a host-network gateway
+# would be unreachable from the browser. GATEWAY_NETWORK=publish restores the
+# old -p 80/-p 443 arrangement anywhere.
+if [[ -z "${GATEWAY_NETWORK:-}" ]]; then
+  if [[ "$(uname -s)" == "Linux" ]]; then GATEWAY_NETWORK=host
+  else GATEWAY_NETWORK=publish; fi
+fi
+case "$GATEWAY_NETWORK" in
+  host)    UPSTREAM_HOST="${UPSTREAM_HOST:-127.0.0.1}" ;;
+  publish) UPSTREAM_HOST="${UPSTREAM_HOST:-airlock-host}" ;;
+  *) echo "GATEWAY_NETWORK must be 'host' or 'publish', not '$GATEWAY_NETWORK'" >&2
+     exit 1 ;;
+esac
 # The browser-facing name. Set SERVER_DOMAIN=lozaprada.org when this server
 # moves to a public domain - see user-authentication-spec.md section 10.7.
 SERVER_DOMAIN="${SERVER_DOMAIN:-airlock.lan}"
@@ -176,9 +199,20 @@ fi
 echo "Starting $IMAGE on https://${SERVER_DOMAIN} (port ${TLS_PORT}); port ${GATEWAY_PORT} redirects"
 echo "    names: airlock.lan, backend/deepface/vision/geoloc/albums/gallery/ollama.airlock.lan"
 echo "    (run ./make-hosts.sh --check to confirm they resolve)"
+if [[ "$GATEWAY_NETWORK" == host ]]; then
+  # nginx binds 80 and 443 itself, so they cannot be remapped with -p; the
+  # port floor check above still applies, since a rootless process binds them.
+  if [[ "$GATEWAY_PORT" != 80 || "$TLS_PORT" != 443 ]]; then
+    echo "GATEWAY_PORT/TLS_PORT other than 80/443 need GATEWAY_NETWORK=publish" >&2
+    exit 1
+  fi
+  NETWORK_ARGS=(--network=host)
+else
+  NETWORK_ARGS=(-p "${GATEWAY_PORT}:80" -p "${TLS_PORT}:443")
+fi
+echo "    network: ${GATEWAY_NETWORK} (upstreams on ${UPSTREAM_HOST})"
 podman run ${AIRLOCK_DETACH_FLAG} --rm --replace --name airlock-gateway \
-  -p "${GATEWAY_PORT}:80" \
-  -p "${TLS_PORT}:443" \
+  "${NETWORK_ARGS[@]}" \
   -e "UPSTREAM_HOST=${UPSTREAM_HOST}" \
   -e "SERVER_DOMAIN=${SERVER_DOMAIN}" \
   -v "${CERT_DIR}:/etc/nginx/certs:ro,z" \

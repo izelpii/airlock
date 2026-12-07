@@ -21,6 +21,21 @@ proxy_connect_timeout 10s;
 proxy_send_timeout    600s;
 proxy_read_timeout    600s;
 
+# Compress what the API sends. Its answers are JSON, which shrinks 5-10x, and
+# several are large: the Photos calendar is 92 KB, the event list 7.5 MB and
+# the video list 8 MB on `family`. Images are already compressed and are left
+# alone (not in gzip_types); text/event-stream is left out so live updates are
+# not held back to fill a compression block. gzip_proxied any: every response
+# here comes from an upstream. A response an upstream already compressed (the
+# frontend's own bundle) passes through untouched.
+gzip            on;
+gzip_proxied    any;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_vary       on;
+gzip_types      application/json application/javascript text/css text/plain
+                text/xml application/xml image/svg+xml;
+
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
@@ -34,6 +49,7 @@ upstream airlock_geoloc   { server ${UPSTREAM_HOST}:5002; }
 upstream airlock_vision   { server ${UPSTREAM_HOST}:5003; }
 upstream airlock_albums   { server ${UPSTREAM_HOST}:5005; }
 upstream airlock_pets     { server ${UPSTREAM_HOST}:5006; }
+upstream airlock_clip     { server ${UPSTREAM_HOST}:5007; }
 upstream airlock_ollama   { server ${UPSTREAM_HOST}:11434; }
 
 # ── Port 80: redirect to HTTPS ────────────────────────────────────────────────
@@ -319,6 +335,14 @@ server {
     listen 80;
     server_name pets.airlock.lan;
     location / { proxy_pass http://airlock_pets; include /etc/nginx/proxy.conf; }
+}
+
+# backend-clip (reverse image search). NO `location /clip/` on the browser
+# origin, for the reason given for /pets/ above.
+server {
+    listen 80;
+    server_name clip.airlock.lan;
+    location / { proxy_pass http://airlock_clip; include /etc/nginx/proxy.conf; }
 }
 
 server {

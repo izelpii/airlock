@@ -44,6 +44,14 @@ html {
   color: #1e293b;
 }
 
+/* The upload percentage beside the top menu's Upload icon. */
+.top-menu-upload-pct {
+  margin-left: 0.4rem;
+  font-size: 0.75rem;
+  color: #1976d2;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Flat Material-inspired Sidebar Styles */
 .sidebar {
   background: #f5f5f5;
@@ -235,3 +243,25 @@ html {
    unselected tab darkens on hover; a keyboard focus shows a ring. */
 .catalog-tab[aria-selected="false"]:hover { color: #212121 !important; }
 .catalog-tab:focus-visible { outline: 2px solid #1976d2; outline-offset: -2px; border-radius: 4px; }
+
+/* ── Album card controls (components/AlbumCard.js) ─────────────────────────
+   The mockup's quieter controls: grey icons beside the name that take their
+   colour only on hover, and small outlined buttons along the bottom. */
+.card-icon-actions .btn {
+  color: #868e96;
+  padding: 0.15rem 0.35rem;
+}
+.card-icon-actions .btn:hover:not(:disabled) {
+  color: #343a40;
+  background: #f1f3f5;
+}
+.card-icon-actions .btn.btn-ghost-danger:hover:not(:disabled) { color: #e55353; }
+.card-compact-actions .btn {
+  font-size: 0.72rem;
+  padding: 0.2rem 0.5rem;
+  border-radius: 4px;
+}
+.card-compact-actions .btn .icon {
+  width: 0.8rem;
+  height: 0.8rem;
+}

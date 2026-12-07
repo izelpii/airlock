@@ -290,6 +290,7 @@ podman run ${AIRLOCK_DETACH_FLAG} --rm --replace --name workflow-backend -p 5000
   --add-host=ollama.airlock.lan:${AIRLOCK_HOST_ALIAS} \
   --add-host=transcode.airlock.lan:${AIRLOCK_HOST_ALIAS} \
   --add-host=pets.airlock.lan:${AIRLOCK_HOST_ALIAS} \
+  --add-host=clip.airlock.lan:${AIRLOCK_HOST_ALIAS} \
   -v "${DATABASE_HOST_DIR}":/app/database:z \
   -v "${AIRLOCK_ROOT}/license":/license:ro,z \
   -v "${SCRIPT_DIR}/workflows":/app/workflows:z \

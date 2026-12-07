@@ -1,30 +1,33 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
-  CCard, CCardBody, CRow, CCol, CButton, CAlert, CForm,
+  CCard, CCardBody, CCardHeader, CRow, CCol, CButton, CAlert, CForm,
   CFormLabel, CFormInput, CSpinner, CBadge, CTable, CTableHead, CTableRow,
-  CTableHeaderCell, CTableBody, CTableDataCell,
+  CTableHeaderCell, CTableBody, CTableDataCell, CTabContent, CTabPane,
 } from '@coreui/react';
 import { transferAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
 import TransferPanel, { TRANSFER_ACTIVE_STATUSES } from '../components/TransferPanel';
 import TransferBatch from '../components/TransferBatch';
+import CatalogTransferHistory from '../components/CatalogTransferHistory';
+import { SendAlbumTab, SendToManyTab } from '../components/TransferSendTabs';
 
 // ─── The transfers area ───────────────────────────────────────────────────────
 //
 // Both directions in one place:
 //
-//   left column   row 1 — whatever is transferring RIGHT NOW: its code, its
-//                 progress and its files. Empty when nothing is.
-//                 row 2 — Receiving, a code from another machine
-//   right column  Recent transfers — the history, either direction, in a panel
+//   left column   Recent transfers — the history, either direction, in a card
 //                 the width of a deployment card
+//   right column  row 1 — whatever is transferring RIGHT NOW: its code, its
+//                 progress and its files. Empty when nothing is.
+//                 row 2 — four tabs, as on the Catalogs page: Sending (an album
+//                 to one machine), Sending to multiple (a code per person),
+//                 Receiving (a code from another machine) and Between catalogs
+//                 (owners only)
 //
-// Row one used to be a second album list, whose only purpose was to carry a
-// Transfer button. That button is on the album card now, which is where an
-// album's actions live, and this row shows the transfer instead of offering to
-// start one - the album was the subject of two pages, and only one of them was
-// about albums (transfer-spec.md sections 3.1 and 3.8).
+// A send starts here too: the Sending tabs ask for the album first, then do
+// what the album card's Transfer and Mass transfer buttons did. Those buttons
+// are gone - everything about a transfer is on this page.
 //
 // An album sent to several people is a GROUP of transfers. It is one chip and
 // one history entry here, never one per person, and selecting it draws the
@@ -32,6 +35,14 @@ import TransferBatch from '../components/TransferBatch';
 //
 // See documentation/specs/transfer-spec.md, and
 // wormhole-album-transfer-spec.md section 8 for the machinery underneath.
+
+// The tabs under the live transfer. The tab follows the URL
+// (/albums/transfers?tab=receive), as the Catalogs page's tabs do; the first is
+// the one with no ?tab.
+export const TRANSFER_TABS = [
+  ['send', 'Sending'], ['multiple', 'Sending to multiple'],
+  ['receive', 'Receiving'], ['catalogs', 'Between catalogs'],
+];
 
 // The history column, matching a deployment card (Deployments.js CARD_WIDTH).
 // Fixed rather than a percentage: it holds one table of short rows, so it needs
@@ -72,7 +83,10 @@ const PANEL_PER_PAGE = 8;
 
 const AlbumTransfers = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const { activeCatalog } = useCatalog();
+  // Transfers between catalogs need owner (catalog-transfer-spec.md 9.1).
+  const isOwner = !activeCatalog?.role || activeCatalog.role === 'owner';
   const [transfers, setTransfers] = useState([]);
   const [batches, setBatches] = useState([]);
   const [code, setCode] = useState('');
@@ -83,6 +97,38 @@ const AlbumTransfers = () => {
   // Null means "whichever is newest", which is what the user wants every time
   // but the one time they picked another from the chips.
   const [shown, setShown] = useState(null);
+
+  // Between catalogs only for an owner. Arriving with a catalog transfer to
+  // show (the album card's link) opens that tab.
+  const tabs = TRANSFER_TABS.filter(([key]) => key !== 'catalogs' || isOwner);
+  const tabFromSearch = (search) => {
+    const t = new URLSearchParams(search).get('tab');
+    if (tabs.some(([key]) => key === t)) return t;
+    return location.state?.catalogTransferId && isOwner ? 'catalogs' : 'send';
+  };
+  const [tab, setTabState] = useState(() => tabFromSearch(location.search));
+
+  // An album card's Transfer or Mass transfer button: the album to choose, and
+  // for Transfer, the send to start. Read once, then taken out of the history
+  // entry, so reloading the page or coming back to it starts nothing again.
+  const [albumRequest] = useState(() => (location.state?.sendAlbumId
+    ? { albumId: location.state.sendAlbumId, start: !!location.state.startSend }
+    : null));
+  useEffect(() => {
+    if (!albumRequest) return;
+    const { sendAlbumId, startSend, ...rest } = location.state || {};
+    navigate({ search: location.search },
+      { replace: true, state: Object.keys(rest).length ? rest : null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => { setTabState(tabFromSearch(location.search)); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [location.search, isOwner]);
+  const setTab = (key) => {
+    setTabState(key);
+    navigate({ search: key === 'send' ? '' : `?tab=${key}` },
+      { replace: true, state: location.state });
+  };
 
   const catalogId = activeCatalog?.id;
 
@@ -100,6 +146,9 @@ const AlbumTransfers = () => {
   }, [catalogId]);
 
   useEffect(() => { load(); }, [load]);
+
+  // A send started from a tab: shown in the live row, once the list has it.
+  const show = async (entry) => { await load(); setShown(entry); };
 
   // What is moving right now, newest first. Both directions: a receive has no
   // code to show but has the same progress and the same files, and "what is
@@ -153,11 +202,6 @@ const AlbumTransfers = () => {
   const labelSlug = label.trim()
     .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
-  const separator = {
-    marginTop: '2.5rem', marginBottom: '1.5rem',
-    border: 0, borderTop: '1px solid #dee2e6', opacity: 1,
-  };
-
   if (!catalogId) {
     return <div className="p-4"><CAlert color="warning">Open a catalog first.</CAlert></div>;
   }
@@ -167,121 +211,18 @@ const AlbumTransfers = () => {
       {error && <CAlert color="danger">{error}</CAlert>}
 
       <CRow className="g-4 align-items-start">
-        {/* ── Left: what is moving now, then how to receive ────────────── */}
-        <CCol xs={12} xl>
-          {/* ── Row one: the live transfer ──
-              Empty when nothing is running - one line rather than nothing at
-              all, because a blank half-page reads as broken and says nothing
-              about where transfers now begin, at the moment the reader is
-              asking (spec 3.5). */}
-          {panel ? (
-            <>
-              {/* Chips only when there is a choice to make. Two albums can send
-                  at once, and a receive can run beside either - the backend
-                  refuses only a SECOND single send of the SAME album. A group
-                  is one chip, however many people it reaches. */}
-              {active.length > 1 && (
-                <div className="d-flex flex-wrap gap-2 mb-3">
-                  {active.map((e) => {
-                    const on = sameEntry(e, panel);
-                    const t = e.item;
-                    return (
-                      <CButton
-                        key={`${e.kind}-${t.id}`}
-                        size="sm"
-                        color={on ? 'primary' : 'secondary'}
-                        variant={on ? undefined : 'outline'}
-                        onClick={() => setShown({ kind: e.kind, id: t.id })}
-                      >
-                        {t.album_name || '—'}
-                        <span className="ms-1 small">
-                          · {e.kind === 'batch' ? `${t.people} people`
-                            : (t.direction === 'send' ? 'sent' : 'received')}
-                        </span>
-                      </CButton>
-                    );
-                  })}
-                </div>
-              )}
-              {panel.kind === 'batch' ? (
-                <TransferBatch key={`batch-${panel.item.id}`} batchId={panel.item.id}
-                  onChanged={load} />
-              ) : (
-                <TransferPanel
-                  key={panel.item.id}
-                  transferId={panel.item.id}
-                  perPage={PANEL_PER_PAGE}
-                  compact
-                  onFinished={load}
-                />
-              )}
-            </>
-          ) : (
-            <div className="text-muted mb-1" style={{ fontSize: '0.9rem' }}>
-              No transfer is running. Start one from <Link to="/albums">Albums</Link>
-              {' '}— the Transfer or Mass transfer button on any album card.
-            </div>
-          )}
-
-          <hr style={separator} />
-          <h4 className="mb-3 fw-bold" style={{ color: '#212121' }}>Receiving</h4>
-
-          <CCard style={{ maxWidth: 620 }}>
-            <CCardBody>
-              <CForm onSubmit={submitReceive}>
-                <div className="mb-3">
-                  <CFormLabel htmlFor="wh-code">Wormhole code</CFormLabel>
-                  <CFormInput
-                    id="wh-code" value={code} required
-                    placeholder="7-revenue-bookseller"
-                    onChange={(e) => setCode(e.target.value)}
-                    style={{ fontFamily: 'monospace', fontSize: '1.1rem' }}
-                  />
-                  <small className="text-muted">
-                    Three parts, separated by dashes, exactly as the sending
-                    machine shows it.
-                  </small>
-                </div>
-
-                <div className="mb-3">
-                  <CFormLabel htmlFor="wh-label">Label (optional)</CFormLabel>
-                  <CFormInput id="wh-label" value={label} placeholder="summer 2019"
-                    onChange={(e) => setLabel(e.target.value)} />
-                  <small className="text-muted d-block">
-                    Every transfer gets its own numbered folder under{' '}
-                    <code>{activeCatalog?.target_directory || '<catalog>'}/transfers/</code>
-                    {labelSlug && <> — this one would be <code>…-{labelSlug}</code>.</>}
-                  </small>
-                  <small className="text-muted">
-                    The folder appears only when every photo has arrived and been
-                    checked, so a half-finished transfer never looks complete.
-                  </small>
-                </div>
-
-                <CButton color="primary" type="submit" disabled={busy || !code.trim()}>
-                  {busy ? <><CSpinner size="sm" className="me-2" />Connecting…</>
-                    : 'Start receiving'}
-                </CButton>
-              </CForm>
-            </CCardBody>
-          </CCard>
-        </CCol>
-
-        {/* ── Right: what has already happened ─────────────────────────────
-            Its own column rather than a section below, and its own column
-            rather than part of either action, because it lists whichever
-            direction a transfer went. Drops under the left column on a narrow
-            window (xs={12}) instead of squeezing both. */}
-        <CCol xs={12} xl="auto" style={{ width: HISTORY_WIDTH }}>
-          <div className="d-flex justify-content-between align-items-center mb-3">
-            <h4 className="fw-bold mb-0" style={{ color: '#212121' }}>
-              Recent transfers
-            </h4>
-            <CButton size="sm" variant="ghost" color="secondary" onClick={load}>
-              Refresh
-            </CButton>
-          </div>
-          <CCard>
+        {/* ── Left: what has already happened ──────────────────────────────
+            A card of its own, apart from either action, because it lists
+            whichever direction a transfer went. Spans the width on a narrow
+            window (xs={12}) instead of squeezing the right column. */}
+        <CCol xs={12} xl="auto" style={{ width: HISTORY_WIDTH, maxWidth: '100%' }}>
+          <CCard data-testid="recent-transfers">
+            <CCardHeader className="d-flex justify-content-between align-items-center py-2">
+              <strong>Recent transfers</strong>
+              <CButton size="sm" variant="ghost" color="secondary" onClick={load}>
+                Refresh
+              </CButton>
+            </CCardHeader>
             <CCardBody className="p-0">
               {history.length === 0 ? (
                 <div className="p-3 small text-muted">Nothing yet.</div>
@@ -348,6 +289,165 @@ const AlbumTransfers = () => {
               )}
             </CCardBody>
           </CCard>
+        </CCol>
+
+        {/* ── Right: what is moving now, then the two ways in ─────────── */}
+        <CCol xs={12} xl style={{ minWidth: 0 }}>
+          {/* ── Row one: the live transfer ──
+              Empty when nothing is running - one line rather than nothing at
+              all, because a blank half-page reads as broken and says nothing
+              about where transfers now begin, at the moment the reader is
+              asking (spec 3.5). */}
+          {panel ? (
+            <>
+              {/* Chips only when there is a choice to make. Two albums can send
+                  at once, and a receive can run beside either - the backend
+                  refuses only a SECOND single send of the SAME album. A group
+                  is one chip, however many people it reaches. */}
+              {active.length > 1 && (
+                <div className="d-flex flex-wrap gap-2 mb-3">
+                  {active.map((e) => {
+                    const on = sameEntry(e, panel);
+                    const t = e.item;
+                    return (
+                      <CButton
+                        key={`${e.kind}-${t.id}`}
+                        size="sm"
+                        color={on ? 'primary' : 'secondary'}
+                        variant={on ? undefined : 'outline'}
+                        onClick={() => setShown({ kind: e.kind, id: t.id })}
+                      >
+                        {t.album_name || '—'}
+                        <span className="ms-1 small">
+                          · {e.kind === 'batch' ? `${t.people} people`
+                            : (t.direction === 'send' ? 'sent' : 'received')}
+                        </span>
+                      </CButton>
+                    );
+                  })}
+                </div>
+              )}
+              {panel.kind === 'batch' ? (
+                <TransferBatch key={`batch-${panel.item.id}`} batchId={panel.item.id}
+                  onChanged={load} />
+              ) : (
+                <TransferPanel
+                  key={panel.item.id}
+                  transferId={panel.item.id}
+                  perPage={PANEL_PER_PAGE}
+                  compact
+                  onFinished={load}
+                />
+              )}
+            </>
+          ) : (
+            <div className="text-muted" style={{ fontSize: '0.9rem' }}>
+              No transfer is running. Send an album from the Sending tabs below,
+              or receive one with a code.
+            </div>
+          )}
+
+
+          {/* ── The tabs: Receiving and Between catalogs, drawn as the
+              Catalogs page draws its tabs (CatalogList.js) - the labels on one
+              white panel, the selected one underlined in the menu's blue, and
+              the light page grey beneath. */}
+          <div className="bg-white rounded mt-4" style={{ border: '1px solid #dee2e6' }}>
+            <div role="tablist" className="d-flex px-3"
+                 style={{ borderBottom: '1px solid #dee2e6' }}>
+              {tabs.map(([key, text]) => {
+                const on = tab === key;
+                return (
+                  <button key={key} type="button" role="tab" aria-selected={on}
+                          onClick={() => setTab(key)}
+                          className="catalog-tab"
+                          style={{
+                            background: 'none', border: 'none',
+                            padding: '0.85rem 1.1rem 0.7rem',
+                            marginBottom: -1,
+                            borderBottom: `2px solid ${on ? '#1976d2' : 'transparent'}`,
+                            color: on ? '#1976d2' : '#5c6873',
+                            fontWeight: on ? 600 : 500,
+                            fontSize: '0.95rem',
+                            cursor: 'pointer',
+                          }}>
+                    {text}
+                  </button>
+                );
+              })}
+            </div>
+            <CTabContent className="bg-light rounded-bottom p-3">
+              <CTabPane role="tabpanel" visible={tab === 'send'}>
+                {tab === 'send' && (
+                  <SendAlbumTab catalogId={catalogId} transfers={transfers}
+                                onShow={show} onChanged={load}
+                                initialAlbumId={albumRequest?.albumId}
+                                autoStart={!!albumRequest?.start} />
+                )}
+              </CTabPane>
+              <CTabPane role="tabpanel" visible={tab === 'multiple'}>
+                {tab === 'multiple' && (
+                  <SendToManyTab catalogId={catalogId} batches={batches} onShow={show}
+                                 initialAlbumId={albumRequest?.albumId} />
+                )}
+              </CTabPane>
+              <CTabPane role="tabpanel" visible={tab === 'receive'}>
+                <CCard style={{ maxWidth: 620 }}>
+                  <CCardBody>
+                    <CForm onSubmit={submitReceive}>
+                      <div className="mb-3">
+                        <CFormLabel htmlFor="wh-code">Wormhole code</CFormLabel>
+                        <CFormInput
+                          id="wh-code" value={code} required
+                          placeholder="7-revenue-bookseller"
+                          onChange={(e) => setCode(e.target.value)}
+                          style={{ fontFamily: 'monospace', fontSize: '1.1rem' }}
+                        />
+                        <small className="text-muted">
+                          Three parts, separated by dashes, exactly as the sending
+                          machine shows it.
+                        </small>
+                      </div>
+
+                      <div className="mb-3">
+                        <CFormLabel htmlFor="wh-label">Label (optional)</CFormLabel>
+                        <CFormInput id="wh-label" value={label} placeholder="summer 2019"
+                          onChange={(e) => setLabel(e.target.value)} />
+                        <small className="text-muted d-block">
+                          Every transfer gets its own numbered folder under{' '}
+                          <code>{activeCatalog?.target_directory || '<catalog>'}/transfers/</code>
+                          {labelSlug && <> — this one would be <code>…-{labelSlug}</code>.</>}
+                        </small>
+                        <small className="text-muted">
+                          The folder appears only when every photo has arrived and been
+                          checked, so a half-finished transfer never looks complete.
+                        </small>
+                      </div>
+
+                      <CButton color="primary" type="submit" disabled={busy || !code.trim()}>
+                        {busy ? <><CSpinner size="sm" className="me-2" />Connecting…</>
+                          : 'Start receiving'}
+                      </CButton>
+                    </CForm>
+                  </CCardBody>
+                </CCard>
+              </CTabPane>
+              {/* An album sent to another catalog on this installation
+                  (catalog-transfer-spec.md section 10.4). Separate from
+                  wormhole: nothing leaves the machine, and it can be a move.
+                  Mounted only once opened. */}
+              {isOwner && (
+                <CTabPane role="tabpanel" visible={tab === 'catalogs'}>
+                  {tab === 'catalogs' && (
+                    <div style={{ maxWidth: 720 }}>
+                      <CatalogTransferHistory catalogId={catalogId}
+                        initialId={location.state?.catalogTransferId} />
+                    </div>
+                  )}
+                </CTabPane>
+              )}
+            </CTabContent>
+          </div>
         </CCol>
       </CRow>
     </div>

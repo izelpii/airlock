@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
 import { MemoryRouter } from 'react-router-dom';
 import TransferBatch, { timeLeft } from './TransferBatch';
-import MassTransferModal from './MassTransferModal';
+import MassTransferForm from './MassTransferForm';
 
 // Sending one album to several people (album-mass-transfer-spec.md section 7),
 // driven as a person would against a mocked API.
@@ -102,13 +102,13 @@ const setValue = async (el, value) => {
   });
 };
 
-// ── the dialog ───────────────────────────────────────────────────────────────
+// ── the form ─────────────────────────────────────────────────────────────────
 
 test('how many people, their labels, and when the codes expire', async () => {
   const created = [];
   const { root, text, button, click } = await mount(
-    <MassTransferModal visible album={{ id: 3, name: 'Summer 2019' }} catalogId={7}
-      onClose={() => {}} onCreated={(...a) => created.push(a)} />,
+    <MassTransferForm album={{ id: 3, name: 'Summer 2019' }} catalogId={7}
+      onCreated={(...a) => created.push(a)} />,
   );
   const labels = () => [...document.body.querySelectorAll('input[aria-label^="Label for person"]')];
   expect(labels()).toHaveLength(2);
@@ -141,8 +141,8 @@ test('an album that already has a group opens it instead', async () => {
   mockState.startError = { response: { status: 409, data: { batch_id: 9 } } };
   const created = [];
   const { root, button, click } = await mount(
-    <MassTransferModal visible album={{ id: 3, name: 'Summer 2019' }} catalogId={7}
-      onClose={() => {}} onCreated={(...a) => created.push(a)} />,
+    <MassTransferForm album={{ id: 3, name: 'Summer 2019' }} catalogId={7}
+      onCreated={(...a) => created.push(a)} />,
   );
   await click(button('Create 2 codes'));
   expect(created).toEqual([[9, []]]);

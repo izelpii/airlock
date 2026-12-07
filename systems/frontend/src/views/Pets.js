@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  CCard, CCardBody, CCardHeader, CContainer, CButton, CModal, CModalHeader,
+  CCard, CCardBody, CContainer, CButton, CModal, CModalHeader,
   CModalTitle, CModalBody, CModalFooter, CForm, CFormInput, CFormSelect,
-  CFormTextarea, CFormLabel, CSpinner, CAlert, CBadge,
+  CFormTextarea, CFormLabel, CSpinner, CAlert,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilPlus, cilPencil, cilX, cilSave, cilPaw } from '@coreui/icons';
@@ -11,6 +11,7 @@ import CreatableSelect from 'react-select/creatable';
 import { petAPI, peopleCategoryAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
 import { API_HOST } from '../config';
+import { CardHead, StatusPill, cardChromeStyle } from '../components/CardChrome';
 
 // ─── Pets ─────────────────────────────────────────────────────────────────────
 //
@@ -185,24 +186,24 @@ const Pets = () => {
       ) : (
         <div className="d-flex flex-wrap gap-3">
           {pets.map((pet) => (
-            <CCard key={pet.id} style={{ width: 230 }}>
-              <CCardHeader className="d-flex align-items-start justify-content-between py-2">
-                <div style={{ minWidth: 0 }}>
-                  <div className="fw-semibold text-truncate" title={pet.name}>{pet.name}</div>
-                  <div className="d-flex gap-1 mt-1">
-                    {pet.species && <CBadge color="secondary">{pet.species}</CBadge>}
-                    {pet.category && <CBadge color="light" className="text-body">{pet.category}</CBadge>}
-                  </div>
-                </div>
-                <button
-                  onClick={(e) => { e.stopPropagation(); openEdit(pet); }}
-                  title="Edit pet"
-                  style={{ background: 'none', border: '1px solid #e0e0e0', borderRadius: 4,
-                           padding: '2px 6px', cursor: 'pointer', color: '#666', lineHeight: 1 }}
-                >
-                  <CIcon icon={cilPencil} style={{ width: 13, height: 13 }} />
-                </button>
-              </CCardHeader>
+            <CCard key={pet.id} style={{ width: 230, ...cardChromeStyle('pet') }}>
+              <CardHead
+                compact
+                kind="pet"
+                title={pet.name}
+                actions={(
+                  <CButton color="info" variant="ghost" size="sm" title="Edit pet"
+                           onClick={(e) => { e.stopPropagation(); openEdit(pet); }}>
+                    <CIcon icon={cilPencil} />
+                  </CButton>
+                )}
+                meta={(pet.species || pet.category) && (
+                  <>
+                    {pet.species && <StatusPill>{pet.species}</StatusPill>}
+                    {pet.category && <StatusPill>{pet.category}</StatusPill>}
+                  </>
+                )}
+              />
 
               <div
                 onClick={() => navigate(`/pets/${catalogId}/${pet.id}`)}
@@ -231,12 +232,13 @@ const Pets = () => {
                 )}
               </div>
 
-              <CCardBody className="py-2" style={{ fontSize: 12 }}>
+              <CCardBody style={{ fontSize: '0.8rem', color: '#6c757d',
+                                  padding: '8px 8px 10px 12px' }}>
                 {pet.description
-                  ? <div className="text-body-secondary text-truncate" title={pet.description}>{pet.description}</div>
-                  : <div className="text-body-secondary fst-italic">No description</div>}
+                  ? <div className="text-truncate" title={pet.description}>{pet.description}</div>
+                  : <div>—</div>}
                 {pet.photo_count > 0 && (
-                  <div className="text-body-secondary mt-1">
+                  <div className="mt-1" style={{ fontSize: '0.72rem', color: '#868e96' }}>
                     {pet.photo_count.toLocaleString()} photograph{pet.photo_count === 1 ? '' : 's'}
                   </div>
                 )}

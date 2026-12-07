@@ -34,6 +34,7 @@ DERIVED = (
     'cache/Albums',       # published album folders (app.py _deploy_album)
     'cache/Deployments',  # published galleries (albums-enhancement-spec.md)
     'cache/Transfers',    # album transfers being sent (wormhole_transfer.py)
+    'cache/Uploads',      # browser uploads in progress (upload_store.py)
     'cache/faces',        # face crops (ai_auto_detect_faces_workflow.py)
     'cache/avatars',      # people's profile photos
     'transfers',          # album transfers received (wormhole_transfer.transfers_root)

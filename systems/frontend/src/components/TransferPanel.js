@@ -10,6 +10,7 @@ import { cilCopy, cilX, cilReload, cilCheckAlt } from '@coreui/icons';
 import { transferAPI } from '../services/api';
 import socketService from '../services/socket';
 import { useCatalog } from '../context/CatalogContext';
+import { formatBytes, pct } from '../utils/format';
 
 // ─── One transfer, live ───────────────────────────────────────────────────────
 // THE transfer screen: the code, both progress bars, and the paginated file
@@ -42,21 +43,6 @@ export const TRANSFER_ACTIVE_STATUSES = [
 // whatever is underneath it up the page (spec 3.7).
 export const TRANSFER_ROW_HEIGHT = 41;
 
-const formatBytes = (n) => {
-  const bytes = Number(n) || 0;
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
-  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
-};
-
-const pct = (done, total) => {
-  const t = Number(total) || 0;
-  if (!t) return 0;
-  return Math.min(100, Math.round((Number(done) || 0) * 100 / t));
-};
 
 export const STATUS_LABEL = {
   pending: 'Starting…',

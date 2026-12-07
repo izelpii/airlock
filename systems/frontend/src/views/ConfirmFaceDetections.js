@@ -24,9 +24,13 @@ import {
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilPlus } from '@coreui/icons';
-import api, { faceDetectionAPI, faceRecognitionAPI, peopleCategoryAPI } from '../services/api';
+import api, {
+  faceDetectionAPI, faceRecognitionAPI, peopleCategoryAPI, similarPeopleAPI,
+} from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
 import FaceThumbnail from '../components/FaceThumbnail';
+import { AiSampleCard, AiTagStrip } from '../components/AiTagPanels';
+import { aiConfidence } from '../utils/aiTags';
 import {
   defaultMinSimilarity,
   formatSimilarity,
@@ -129,23 +133,48 @@ const ProfileThumb = ({ person, size = 40 }) => {
 
 // ─── Candidate card ───────────────────────────────────────────────────────────
 
-const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, onConfirmed, onRejected, onOpenTagModal }) => {
+const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, personName,
+                         onConfirmed, onRejected, onOpenTagModal }) => {
   const [busy, setBusy] = useState(null); // 'confirm' | 'reject' | null
   const [done, setDone] = useState(null); // 'confirmed' | 'rejected' | null
   const [err, setErr] = useState(null);
+  // Also about as close to someone else (similar-people-spec.md 8): ask once.
+  const [asking, setAsking] = useState(false);
+  const [taggedAs, setTaggedAs] = useState(null);
+  const alike = face.lookalike;
+
+  // The answer is recorded as a second look, so Similar people does not ask again.
+  const handleChoose = async (pid, name) => {
+    setBusy('confirm');
+    setErr(null);
+    try {
+      await similarPeopleAPI.answer(catalogId, {
+        face_id: face.face_id, a: personId, b: alike.person_id, verdict: 'person',
+        person_id: pid, face_was: null });
+      setAsking(false);
+      setDone('confirmed');
+      setTaggedAs(name);
+      if (pid === personId) onConfirmed(face.face_id); else onRejected(face.face_id);
+    } catch (e) {
+      setErr(e?.response?.data?.error || 'Failed to tag. Try again.');
+    } finally {
+      setBusy(null);
+    }
+  };
 
   // The photograph's date: master_datetime, decided at ingest.
   const dateStr = face.master_datetime ? face.master_datetime.slice(0, 10) : null;
 
   const handleConfirm = async () => {
+    if (alike) { setAsking(true); return; }
     setBusy('confirm');
     setErr(null);
     try {
       await faceDetectionAPI.tagFace(catalogId, face.face_id, personId);
       setDone('confirmed');
       onConfirmed(face.face_id);
-    } catch {
-      setErr('Failed to confirm. Try again.');
+    } catch (e) {
+      setErr(e?.response?.data?.error || 'Failed to confirm. Try again.');
     } finally {
       setBusy(null);
     }
@@ -158,8 +187,8 @@ const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, onCon
       await faceRecognitionAPI.rejectCandidate(catalogId, face.face_id, personId);
       setDone('rejected');
       onRejected(face.face_id);
-    } catch {
-      setErr('Failed to reject. Try again.');
+    } catch (e) {
+      setErr(e?.response?.data?.error || 'Failed to reject. Try again.');
     } finally {
       setBusy(null);
     }
@@ -191,11 +220,33 @@ const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, onCon
         <FaceThumbnail face={face} size={96} />
       </div>
 
-      {dateStr && (
-        <div style={{ width: '100%', textAlign: 'center', fontSize: '0.75rem', color: '#495057' }}>
-          {dateStr}
-        </div>
+      {face.ai_tag && (
+        <CBadge color="light" textColor="dark" title={`The AI guesses ${face.ai_tag.person_name}`}
+                style={{ border: '1px dashed #6f42c1', fontSize: '0.68rem' }}>
+          {face.ai_tag.person_name}? · {aiConfidence(face.ai_tag.confidence)}
+        </CBadge>
       )}
+
+      {alike && !done && (
+        <CBadge color="warning" textColor="dark" data-testid="lookalike-badge"
+                title={`About as close to ${alike.name}: check before tagging`}
+                style={{ fontSize: '0.68rem' }}>
+          also like {alike.name}
+        </CBadge>
+      )}
+
+      <div style={{ width: '100%', textAlign: 'center', fontSize: '0.75rem', color: '#495057' }}>
+        {dateStr}
+        {/* The whole photo, in a new tab: a small crop can be ambiguous even
+            to a person. A plain link - nothing is fetched until it is opened. */}
+        {face.file_id != null && (
+          <>
+            {dateStr ? ' · ' : ''}
+            <a href={`/photos/${catalogId}/${face.file_id}`} target="_blank" rel="noopener noreferrer"
+               title="Open the photo in a new tab" data-testid="photo-link">photo ↗</a>
+          </>
+        )}
+      </div>
 
       {face.best_match && similarity != null && (
         <div style={{ width: '100%' }}>
@@ -223,7 +274,26 @@ const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, onCon
         <div style={{ fontSize: '0.7rem', color: '#dc3545', textAlign: 'center' }}>{err}</div>
       )}
 
-      {!done && (
+      {asking && !done && (
+        <div data-testid="lookalike-ask" style={{ width: '100%', fontSize: '0.72rem', textAlign: 'center' }}>
+          <div style={{ marginBottom: 4 }}>
+            This face also looks like {alike.name}. Tag it as {personName}?
+          </div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <CButton size="sm" color="success" disabled={!!busy}
+                     style={{ flex: 1, fontSize: '0.7rem', padding: '2px 0' }}
+                     onClick={() => handleChoose(personId, personName)}>{personName}</CButton>
+            <CButton size="sm" color="success" variant="outline" disabled={!!busy}
+                     style={{ flex: 1, fontSize: '0.7rem', padding: '2px 0' }}
+                     onClick={() => handleChoose(alike.person_id, alike.name)}>{alike.name}</CButton>
+          </div>
+          <CButton size="sm" color="secondary" variant="ghost" disabled={!!busy}
+                   style={{ fontSize: '0.7rem', padding: '1px 6px', marginTop: 2 }}
+                   onClick={() => setAsking(false)}>Cancel</CButton>
+        </div>
+      )}
+
+      {!done && !asking && (
         <div style={{ display: 'flex', gap: 6, width: '100%' }}>
           <CButton
             size="sm"
@@ -248,7 +318,9 @@ const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, onCon
       )}
 
       {done === 'confirmed' && (
-        <div style={{ fontSize: '0.75rem', color: '#198754', fontWeight: 600 }}>✓ Confirmed</div>
+        <div style={{ fontSize: '0.75rem', color: '#198754', fontWeight: 600 }}>
+          {taggedAs ? `✓ Tagged ${taggedAs}` : '✓ Confirmed'}
+        </div>
       )}
       {done === 'rejected' && (
         <div style={{ fontSize: '0.75rem', color: '#dc3545', fontWeight: 600 }}>✗ Rejected</div>
@@ -257,174 +329,14 @@ const CandidateCard = ({ face, minSimilarity, metric, catalogId, personId, onCon
   );
 };
 
-// ─── Auto-tagged faces panel (Phase 4) ────────────────────────────────────────
-// Surfaces anything the model tagged without human review, with the evidence
-// behind each decision and a one-click undo. Auto-tags never enter the reference
-// set, so reverting one costs nothing downstream.
-
-const EvidenceList = ({ evidenceJson }) => {
-  let evidence = null;
-  try {
-    evidence = JSON.parse(evidenceJson || '{}');
-  } catch {
-    return null;
-  }
-  const terms = evidence.terms || [];
-  if (!terms.length) return null;
-  return (
-    <div style={{ marginTop: 6, fontSize: '0.7rem', color: '#555' }}>
-      {terms.map((t, i) => (
-        <div key={i} style={{ display: 'flex', gap: 6, lineHeight: 1.5 }}>
-          <span style={{
-            fontWeight: 600, minWidth: 92,
-            color: t.contrib >= 0 ? '#198754' : '#b02a37',
-          }}>
-            {t.signal} {t.contrib >= 0 ? '+' : ''}{Number(t.contrib).toFixed(2)}
-          </span>
-          <span style={{ color: '#888' }}>{t.detail}</span>
-        </div>
-      ))}
-    </div>
-  );
-};
-
-const AutoTaggedPanel = ({ catalogId }) => {
-  const [tags, setTags] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(null);
-  const [error, setError] = useState(null);
-
-  const load = useCallback(async () => {
-    if (!catalogId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const r = await faceRecognitionAPI.getAutoTags(catalogId);
-      setTags(r.data.auto_tags || []);
-    } catch {
-      setTags([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [catalogId]);
-
-  useEffect(() => { load(); }, [load]);
-
-  const revertOne = async (faceId) => {
-    setBusy(faceId);
-    try {
-      await faceRecognitionAPI.revertAutoTag(catalogId, faceId);
-      setTags(prev => prev.filter(t => t.face_detection_id !== faceId));
-    } catch {
-      setError('Could not revert that tag.');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const revertRun = async (executionId) => {
-    setBusy(`run-${executionId}`);
-    try {
-      await faceRecognitionAPI.revertAutoTagRun(catalogId, executionId);
-      setTags(prev => prev.filter(t => t.execution_id !== executionId));
-    } catch {
-      setError('Could not revert that run.');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  if (!loading && tags.length === 0) return null;   // nothing auto-tagged, stay out of the way
-
-  const runs = [...new Set(tags.map(t => t.execution_id).filter(Boolean))];
-
-  return (
-    <CCard className="mb-3" style={{ borderLeft: '4px solid #6f42c1' }}>
-      <CCardBody className="py-3">
-        <div className="d-flex align-items-center justify-content-between">
-          <div>
-            <strong style={{ fontSize: '0.9rem' }}>Auto-tagged by the model</strong>
-            <CBadge color="secondary" className="ms-2">{tags.length}</CBadge>
-            <div style={{ fontSize: '0.78rem', color: '#888', marginTop: 2 }}>
-              Assigned without human review. These are not used as reference faces —
-              confirm one to promote it, or revert it back to the queue.
-            </div>
-          </div>
-          <div className="d-flex gap-2">
-            {runs.map(run => (
-              <CButton
-                key={run} size="sm" color="secondary" variant="outline"
-                disabled={busy === `run-${run}`}
-                onClick={() => revertRun(run)}
-              >
-                {busy === `run-${run}` ? <CSpinner size="sm" /> : `Revert run #${run}`}
-              </CButton>
-            ))}
-            <CButton size="sm" color="secondary" variant="outline"
-                     onClick={() => setOpen(o => !o)}>
-              {open ? 'Hide' : 'Review'}
-            </CButton>
-          </div>
-        </div>
-
-        {error && <div style={{ fontSize: '0.78rem', color: '#dc3545', marginTop: 6 }}>{error}</div>}
-
-        {open && (
-          <div className="mt-3" style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
-            {tags.map(tag => (
-              <div key={tag.id} style={{
-                border: '1px solid #dee2e6', borderRadius: 8, padding: 10, width: 300,
-              }}>
-                <div style={{ display: 'flex', gap: 10 }}>
-                  <FaceThumbnail
-                    face={{
-                      ai_crop_path: tag.ai_crop_path, file_path: tag.file_path,
-                      x: tag.x, y: tag.y, w: tag.w, h: tag.h,
-                      image_width: tag.image_width, image_height: tag.image_height,
-                    }}
-                    size={64}
-                  />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="fw-semibold" style={{ fontSize: '0.85rem' }}>
-                      {tag.person_name || `Person ${tag.person_id}`}
-                    </div>
-                    <div style={{ fontSize: '0.75rem', color: '#198754', fontWeight: 600 }}>
-                      similarity {Math.round((1 - tag.contextual_distance) * 100)}
-                      <span style={{ color: '#888', fontWeight: 400 }}>
-                        {' '}({(tag.confidence * 100).toFixed(1)}% confidence)
-                      </span>
-                    </div>
-                    <div style={{
-                      fontSize: '0.7rem', color: '#888', overflow: 'hidden',
-                      textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                    }}>
-                      {tag.file_name}
-                    </div>
-                  </div>
-                </div>
-                <EvidenceList evidenceJson={tag.evidence} />
-                <CButton
-                  size="sm" color="secondary" variant="outline" className="w-100 mt-2"
-                  disabled={busy === tag.face_detection_id}
-                  onClick={() => revertOne(tag.face_detection_id)}
-                >
-                  {busy === tag.face_detection_id ? <CSpinner size="sm" /> : 'Revert'}
-                </CButton>
-              </div>
-            ))}
-          </div>
-        )}
-      </CCardBody>
-    </CCard>
-  );
-};
-
-
 // ─── Main component ───────────────────────────────────────────────────────────
 
 const ConfirmFaceDetections = () => {
-  const { activeCatalog } = useCatalog();
+  const { activeCatalog, setActiveCatalog } = useCatalog();
+  // AI face tags (ai-face-tags-spec.md 8): 'shadow' checks a sample, 'on'
+  // shows each person's AI tags above their candidates.
+  const aiMode = activeCatalog?.ai_tags_mode || 'off';
+  const isOwner = !activeCatalog?.role || activeCatalog.role === 'owner';
   const [minSimilarity, setMinSimilarity] = useState(() => defaultMinSimilarity());
   const metric = activeCatalog?.similarity_metric || DEFAULT_METRIC;
 
@@ -438,6 +350,9 @@ const ConfirmFaceDetections = () => {
   const [error, setError] = useState(null);
 
   const [selectedPerson, setSelectedPerson] = useState(null);
+  // The right side's sections, as tabs: the person's candidates, and - with AI
+  // tags on - the faces the AI tagged as them.
+  const [personTabState, setPersonTab] = useState('candidates');
   const [actioned, setActioned] = useState(new Set()); // face_ids confirmed or rejected this session
   // How many of each person's candidates were actioned since the summary was
   // counted, so the badges go down as the reviewer works without a recount.
@@ -674,9 +589,13 @@ const ConfirmFaceDetections = () => {
   const [acceptAllResult, setAcceptAllResult] = useState(null);
   const [showAcceptAllModal, setShowAcceptAllModal] = useState(false);
 
-  const confirmAcceptPage = useCallback(async () => {
+  // Faces on this page also about as close to someone else (similar-people-spec.md 8).
+  const lookalikeCount = useMemo(() => pageSlice.filter(f => f.lookalike).length, [pageSlice]);
+
+  const confirmAcceptPage = useCallback(async (leaveLookalikesOut = false) => {
     if (!activeCatalog || !selectedPerson || pageSlice.length === 0) return;
-    const faceIds = pageSlice.map(f => f.face_id);
+    const faceIds = pageSlice.filter(f => !(leaveLookalikesOut && f.lookalike)).map(f => f.face_id);
+    if (faceIds.length === 0) { setShowAcceptAllModal(false); return; }
 
     setAcceptingAll(true);
     setAcceptAllResult(null);
@@ -722,8 +641,8 @@ const ConfirmFaceDetections = () => {
       setConfirmedCount(c => c + 1);
       setShowTagModal(false);
       setTagModalFace(null);
-    } catch {
-      setError('Failed to tag face. Try again.');
+    } catch (e) {
+      setError(e?.response?.data?.error || 'Failed to tag face. Try again.');
     }
   };
 
@@ -766,6 +685,15 @@ const ConfirmFaceDetections = () => {
   const selectedCounts = selectedPerson ? summary.people?.[String(selectedPerson.id)] : null;
   const selectedActioned = selectedPerson ? (actionedByPerson[String(selectedPerson.id)] || 0) : 0;
   const activeMetricLabel = METRICS.find(m => m.value === metric)?.label ?? metric;
+  // The AI tab exists only while AI tags are on; otherwise Candidates is shown.
+  const selectedAiCount = selectedPerson
+    ? (people.find((p) => p.id === selectedPerson.id)?.ai_face_count || 0) : 0;
+  const personTabs = [
+    ['candidates', `Candidates (${remainingTotal})`],
+    ...(aiMode === 'on' && selectedPerson
+      ? [['ai', `AI tagged as ${selectedPerson.name} (${selectedAiCount})`]] : []),
+  ];
+  const personTab = personTabs.some(([k]) => k === personTabState) ? personTabState : 'candidates';
 
   // ── Render ────────────────────────────────────────────────────────────────
   if (!activeCatalog) {
@@ -824,9 +752,11 @@ const ConfirmFaceDetections = () => {
         </CCardBody>
       </CCard>
 
-      {/* Auto-tagged faces (only rendered when the model has tagged something) */}
-
-      <AutoTaggedPanel catalogId={activeCatalog.id} />
+      {/* AI tags, being checked (ai-face-tags-spec.md 8.3) */}
+      {aiMode === 'shadow' && (
+        <AiSampleCard catalog={activeCatalog} isOwner={isOwner}
+                      onModeChanged={(mode) => setActiveCatalog({ ...activeCatalog, ai_tags_mode: mode })} />
+      )}
 
       {/* Alerts */}
       {error && <CAlert color="danger" dismissible onClose={() => setError(null)}>{error}</CAlert>}
@@ -914,6 +844,12 @@ const ConfirmFaceDetections = () => {
                           {count}
                         </CBadge>
                       )}
+                      {aiMode === 'on' && person.ai_face_count > 0 && (
+                        <CBadge color="light" textColor="dark" title="AI-tagged faces to confirm"
+                                style={{ fontSize: '0.68rem', flexShrink: 0, border: '1px dashed #6f42c1' }}>
+                          AI {person.ai_face_count}
+                        </CBadge>
+                      )}
                     </div>
                   );
                 })}
@@ -932,7 +868,42 @@ const ConfirmFaceDetections = () => {
             )}
 
             {selectedPerson && (
-              <>
+              <div className="bg-white rounded" style={{ border: '1px solid #dee2e6' }}>
+                {/* The sections as tabs, drawn as the Catalogs and Transfers
+                    pages draw theirs: labels on one white panel, the selected
+                    one underlined in the menu's blue, the light grey beneath. */}
+                <div role="tablist" className="d-flex px-3" style={{ borderBottom: '1px solid #dee2e6' }}>
+                  {personTabs.map(([key, text]) => {
+                    const on = personTab === key;
+                    return (
+                      <button key={key} type="button" role="tab" aria-selected={on}
+                              onClick={() => setPersonTab(key)}
+                              className="catalog-tab"
+                              style={{
+                                background: 'none', border: 'none',
+                                padding: '0.85rem 1.1rem 0.7rem', marginBottom: -1,
+                                borderBottom: `2px solid ${on ? '#1976d2' : 'transparent'}`,
+                                color: on ? '#1976d2' : '#5c6873',
+                                fontWeight: on ? 600 : 500, fontSize: '0.95rem', cursor: 'pointer',
+                              }}>
+                        {text}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="bg-light rounded-bottom p-3">
+                {/* AI tags to confirm (ai-face-tags-spec.md 8.2). Mounted only
+                    while shown: it loads the person's AI tags. */}
+                {personTab === 'ai' && (
+                  <AiTagStrip key={selectedPerson.id} catalogId={activeCatalog.id} person={selectedPerson}
+                              inTab
+                              onChanged={(what, n) => {
+                                if (what === 'accepted') setConfirmedCount((c) => c + n);
+                                setPeople((ps) => ps.map((p) => (p.id === selectedPerson.id
+                                  ? { ...p, ai_face_count: Math.max(0, (p.ai_face_count || 0) - n) } : p)));
+                              }} />
+                )}
+                {personTab === 'candidates' && (<>
                 <div className="mb-3 d-flex align-items-center justify-content-between">
                   <div>
                     <span className="fw-semibold" style={{ fontSize: '1rem', color: '#212121' }}>
@@ -1036,6 +1007,7 @@ const ConfirmFaceDetections = () => {
                         metric={metric}
                         catalogId={activeCatalog.id}
                         personId={selectedPerson.id}
+                        personName={selectedPerson.name}
                         onConfirmed={handleConfirmed}
                         onRejected={handleRejected}
                         onOpenTagModal={handleOpenTagModal}
@@ -1058,7 +1030,9 @@ const ConfirmFaceDetections = () => {
                     </CButton>
                   </div>
                 )}
-              </>
+                </>)}
+                </div>
+              </div>
             )}
           </CCol>
         </CRow>
@@ -1088,6 +1062,13 @@ const ConfirmFaceDetections = () => {
             recognition runs compare against it. Faces that already have a person are
             left alone.
           </p>
+          {lookalikeCount > 0 && (
+            <CAlert color="warning" className="mt-3 mb-0 py-2" style={{ fontSize: '0.85rem' }}
+                    data-testid="lookalike-bulk">
+              {lookalikeCount} of these also look like someone else (marked
+              &ldquo;also like&rdquo;). Leave them out to look at them one by one.
+            </CAlert>
+          )}
         </CModalBody>
         <CModalFooter>
           <CButton
@@ -1097,14 +1078,22 @@ const ConfirmFaceDetections = () => {
           >
             Cancel
           </CButton>
-          <CButton color="primary" disabled={acceptingAll} onClick={confirmAcceptPage}>
+          {lookalikeCount > 0 && lookalikeCount < pageSlice.length && (
+            <CButton color="primary" variant="outline" disabled={acceptingAll}
+                     onClick={() => confirmAcceptPage(true)}>
+              Leave those {lookalikeCount} out
+            </CButton>
+          )}
+          <CButton color="primary" disabled={acceptingAll} onClick={() => confirmAcceptPage(false)}>
             {acceptingAll ? (
               <>
                 <CSpinner size="sm" className="me-2" />
                 Tagging…
               </>
             ) : (
-              `Tag ${pageSlice.length} face${pageSlice.length === 1 ? '' : 's'}`
+              lookalikeCount > 0
+                ? `Tag all as ${selectedPerson?.name}`
+                : `Tag ${pageSlice.length} face${pageSlice.length === 1 ? '' : 's'}`
             )}
           </CButton>
         </CModalFooter>

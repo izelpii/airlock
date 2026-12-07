@@ -87,6 +87,7 @@ services:
           - ollama.airlock.lan
           - transcode.airlock.lan
           - pets.airlock.lan
+          - clip.airlock.lan
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/gateway-health"]
       <<: *http-ok
@@ -167,6 +168,22 @@ services:
       - pets-weights:/app/weights
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5006/health', timeout=5)"]
+      <<: *http-ok
+      start_period: 60s
+
+  clip:
+    <<: [*image-defaults, *settings]
+    image: ${AIRLOCK_IMAGES:-ghcr.io/izelpii}/airlock-clip:${AIRLOCK_VERSION:-latest}
+    environment:
+      <<: *owner
+      CLIP_CONCURRENCY: ${CLIP_CONCURRENCY:-2}
+      CLIP_ORT_THREADS: ${CLIP_ORT_THREADS:-4}
+    volumes:
+      # Reverse image search's model, added by hand - README.md, "Reverse
+      # image search". Without it /embed answers 503 and /health says why.
+      - clip-weights:/app/weights
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5007/health', timeout=5)"]
       <<: *http-ok
       start_period: 60s
 
@@ -266,5 +283,6 @@ volumes:
   deepface-faces: {}
   deepface-uploads: {}
   pets-weights: {}
+  clip-weights: {}
   gallery-state: {}
   ollama: {}

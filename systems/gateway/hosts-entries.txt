@@ -30,3 +30,4 @@
 127.0.0.1   ollama.airlock.lan
 127.0.0.1   transcode.airlock.lan
 127.0.0.1   pets.airlock.lan
+127.0.0.1   clip.airlock.lan

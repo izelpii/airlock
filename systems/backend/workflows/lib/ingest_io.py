@@ -86,3 +86,50 @@ def hash_and_copy(source_path, staged_path, chunk, burst=None):
             pass
         raise
     return sha.hexdigest()
+
+
+# ── Hard links for catalog transfers (catalog-transfer-spec.md section 6.4.1) ─
+#
+# A catalog transfer stages a folder named catalog-transfer-NNN in the target
+# catalog's transfers/. Those files are already photos of this installation -
+# hard links to the source catalog's originals, or copies made on this disk -
+# so the import links them into the catalog instead of copying them again.
+# Uploads and wormhole receives keep copying: their staged file is the only
+# copy, and nothing deletes it from transfers/consumed/.
+
+CATALOG_TRANSFER_PREFIX = 'catalog-transfer-'
+
+
+def link_from_catalog_transfer(source_dir, path):
+    """True when `path` is inside a catalog transfer folder of a transfers/ root
+    and linking is not switched off (AIRLOCK_CATALOG_TRANSFER_LINK=0)."""
+    if os.environ.get('AIRLOCK_CATALOG_TRANSFER_LINK', '1').strip() in ('0', 'false', 'no'):
+        return False
+    if not source_dir or os.path.basename(os.path.normpath(source_dir)) != 'transfers':
+        return False
+    rel = os.path.relpath(path, source_dir)
+    if rel.startswith('..'):
+        return False
+    return rel.split(os.sep, 1)[0].startswith(CATALOG_TRANSFER_PREFIX)
+
+
+def link_staged(source_path, staged_path):
+    """
+    A hard link to source_path at staged_path, made under a `.part` name and
+    renamed, so a crash never leaves a half-made name. Raises OSError when the
+    link cannot be made - another device (EXDEV), no permission - and the caller
+    copies instead.
+    """
+    partial = staged_path + '.part'
+    os.makedirs(os.path.dirname(staged_path), exist_ok=True)
+    try:
+        if os.path.lexists(partial):
+            os.remove(partial)
+        os.link(source_path, partial)
+        os.replace(partial, staged_path)
+    except BaseException:
+        try:
+            os.remove(partial)
+        except OSError:
+            pass
+        raise

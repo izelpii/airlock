@@ -16,7 +16,7 @@ jest.mock('../services/api', () => ({
     version: () => Promise.resolve({ data: { version: '6.4.1', license: mockState.license } }),
   },
 }));
-jest.mock('../context/CatalogContext', () => ({ useCatalog: () => ({ activeCatalog: null }) }));
+jest.mock('../context/CatalogContext', () => ({ useCatalog: () => ({ activeCatalog: mockState.catalog || null }) }));
 jest.mock('../context/AuthContext', () => ({ useAuth: () => ({ isAdmin: false }) }));
 
 beforeAll(() => {
@@ -60,5 +60,47 @@ test('no line without a valid license, or with the panel collapsed', async () =>
   mockState.license = { status: 'licensed', name: 'izelpi' };
   const { root, line } = await mount(false);
   expect(line()).toBeNull();
+  act(() => root.unmount());
+});
+
+test('the Search group lists Reverse image search between Search and Saved searches', async () => {
+  mockState.catalog = { id: 7, name: 'Test' };
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(
+      <MemoryRouter initialEntries={['/search/image']}>
+        <AppSidebar visible setVisible={() => {}} />
+      </MemoryRouter>,
+    );
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  const labels = [...container.querySelectorAll('.ps-menu-label')].map((n) => n.textContent);
+  const i = labels.indexOf('Reverse image search');
+  expect(i).toBeGreaterThan(-1);
+  expect(labels[i - 1]).toBe('Search');
+  expect(labels[i + 1]).toBe('Saved searches');
+  mockState.catalog = null;
+  act(() => root.unmount());
+});
+
+test('Recognition lists Similar people after Identify groups, open on its page', async () => {
+  mockState.catalog = { id: 7, name: 'Test' };
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(
+      <MemoryRouter initialEntries={['/similar-people']}>
+        <AppSidebar visible setVisible={() => {}} />
+      </MemoryRouter>,
+    );
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  const labels = [...container.querySelectorAll('.ps-menu-label')].map((n) => n.textContent);
+  const i = labels.indexOf('Similar people');
+  expect(i).toBeGreaterThan(-1);
+  expect(labels[i - 1]).toBe('Identify groups');
+  expect(labels[i + 1]).toBe('Identify pets');
+  mockState.catalog = null;
   act(() => root.unmount());
 });

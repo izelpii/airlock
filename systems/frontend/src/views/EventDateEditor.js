@@ -1,6 +1,7 @@
 import React, {
   useState, useEffect, useMemo, useRef, useContext, useCallback,
 } from 'react';
+import { NEEDS_RENDERED_COPY } from '../utils/mediaTypes';
 import {
   useParams, useNavigate, Link, UNSAFE_NavigationContext,
 } from 'react-router-dom';
@@ -28,7 +29,8 @@ import { parseWallTime, formatDayShort, formatTime12 } from '../utils/wallTime';
 // The same list as EventDetail's: formats a browser cannot show until an
 // alternative version is rendered. Here they get a placeholder tile instead of
 // being skipped (section 4.1).
-const NEEDS_ALTERNATIVE_EXTS = new Set(['heic', 'heif', 'cr3', 'cr2', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2']);
+// From utils/mediaTypes.js, the one browser-side list (fix-raw-import-spec.md).
+const NEEDS_ALTERNATIVE_EXTS = new Set([...NEEDS_RENDERED_COPY].map((e) => e.slice(1)));
 
 const LEAVE_MESSAGE = 'You have date changes that are not saved. Leave and lose them?';
 

@@ -10,6 +10,7 @@
 #   backend-transcode  video previews; same modes (AIRLOCK_TRANSCODE_MODE)
 #   backend-geoloc     pod
 #   backend-pets       pod; only started when a catalog has pets enabled
+#   backend-clip       pod; only started when a catalog has image search enabled
 #   backend-vision     pod  (needs Ollama on the host)
 #   backend-albums     pod  (needs Ollama on the host)
 #   backend            pod
@@ -89,7 +90,7 @@ OS="$(uname -s)"
 # also its directory under systems/ and its log file. ONE list: the three places
 # below that launch a service all ask it whether to pass --build, so a service
 # added here is buildable everywhere without touching them.
-BUILDABLE="gateway backend-deepface backend-transcode backend-geoloc backend-vision backend-albums backend-pets backend album-gallery frontend"
+BUILDABLE="gateway backend-deepface backend-transcode backend-geoloc backend-vision backend-albums backend-pets backend-clip backend album-gallery frontend"
 
 # What people actually type. 'backend' is deliberately NOT a prefix match:
 # matching it loosely would build backend-geoloc, backend-vision and
@@ -100,6 +101,7 @@ build_alias() {
     transcode) echo backend-transcode ;;
     geoloc)    echo backend-geoloc ;;
     pets)      echo backend-pets ;;
+    clip)      echo backend-clip ;;
     vision)    echo backend-vision ;;
     albums)    echo backend-albums ;;
     gallery)   echo album-gallery ;;
@@ -554,6 +556,7 @@ if [[ "$GATEWAY_UP" == "1" && "$NAMES_RESOLVE" == "1" ]]; then
   ok "health checks will use the service names"
   URL_GEOLOC="http://geoloc.airlock.lan/health"
   URL_PETS="http://pets.airlock.lan/health"
+  URL_CLIP="http://clip.airlock.lan/health"
   URL_VISION="http://vision.airlock.lan/health"
   URL_BACKEND="http://backend.airlock.lan/api/catalogs"
   URL_GALLERY="http://gallery.airlock.lan/albums.json"
@@ -563,6 +566,7 @@ else
   warn "  (the services themselves are unaffected - only these checks)"
   URL_GEOLOC="http://localhost:5002/health"
   URL_PETS="http://localhost:5006/health"
+  URL_CLIP="http://localhost:5007/health"
   URL_VISION="http://localhost:5003/health"
   URL_BACKEND="http://localhost:5000/api/catalogs"
   URL_GALLERY="http://localhost:3001/albums.json"
@@ -581,20 +585,20 @@ echo "── Pods ────────────────────�
 # Uses python3 rather than sqlite3: the latter is not installed on every host
 # (homeserver has no sqlite3 CLI), while python3 is a hard requirement of the
 # backend anyway. A catalog with no property, or no database yet, is "off".
-airlock_pets_enabled() {
+airlock_catalog_flag() { # airlock_catalog_flag <catalog_properties key>
   # $ROOT is this script's own; SCRIPT_DIR does not exist here, and under
   # `set -u` a fallback naming it would be a trap waiting for the day
   # AIRLOCK_ROOT is empty.
   local root="${AIRLOCK_ROOT:-$ROOT}/catalogs"
   [[ -d "$root" ]] || return 1
-  "${AIRLOCK_PYTHON:-python3}" - "$root" <<'PY' 2>/dev/null
+  "${AIRLOCK_PYTHON:-python3}" - "$root" "$1" <<'PY' 2>/dev/null
 import glob, os, sqlite3, sys
-root = sys.argv[1]
+root, key = sys.argv[1], sys.argv[2]
 for db in glob.glob(os.path.join(root, '*', 'workflow_results.db')):
     try:
         c = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
         row = c.execute("SELECT value FROM catalog_properties "
-                        " WHERE key = 'pets_enabled'").fetchone()
+                        " WHERE key = ?", (key,)).fetchone()
         c.close()
         if row and str(row[0]) == '1':
             sys.exit(0)
@@ -603,6 +607,9 @@ for db in glob.glob(os.path.join(root, '*', 'workflow_results.db')):
 sys.exit(1)
 PY
 }
+airlock_pets_enabled() { airlock_catalog_flag pets_enabled; }
+# The twin, for reverse image search (reverseImageSearch-spec.md section 10).
+airlock_image_search_enabled() { airlock_catalog_flag image_search_enabled; }
 
 start_pod() { # start_pod <dir> <name> <health-url>
   local dir="$SYSTEMS/$1" name="$2" url="${3:-}"
@@ -634,10 +641,43 @@ else
         enabled. Turn Pets on for a catalog (it is on by default for a new one)
         and run this again."
 fi
+# The same rule for reverse image search: off costs nothing.
+if airlock_image_search_enabled; then
+  start_pod backend-clip  backend-clip  "$URL_CLIP"
+else
+  echo "── backend-clip ─────────────────────────────────────────────────────────"
+  echo "  not started: no catalog has image search enabled"
+  not_built backend-clip "not started, so not built - no catalog has image
+        search enabled. Turn Reverse image search on for a catalog and run
+        this again."
+fi
 start_pod backend-vision  backend-vision  "$URL_VISION"
 start_pod backend-albums  backend-albums  ""
 start_pod backend         backend         "$URL_BACKEND"
 start_pod album-gallery   album-gallery   "$URL_GALLERY"
+
+echo
+echo "── Apple TV discovery ───────────────────────────────────────────────────"
+# Announces every enabled gallery deployment on the local network (Bonjour), so
+# the Airlock TV app finds them without typing an address. Runs on the HOST:
+# multicast from inside the podman VM never reaches the home network. Reads the
+# same catalogs folder the gallery mounts; serves nothing itself.
+# Opt out with AIRLOCK_TV_DISCOVERY=0. See tools/advertise_galleries.py.
+if [[ "${AIRLOCK_TV_DISCOVERY:-1}" == "0" ]]; then
+  echo "  - off (AIRLOCK_TV_DISCOVERY=0)"
+elif command -v dns-sd >/dev/null 2>&1 || command -v avahi-publish-service >/dev/null 2>&1; then
+  _adv_pid="$LOGS/advertise-galleries.pid"
+  if [[ -f "$_adv_pid" ]] && kill -0 "$(cat "$_adv_pid")" 2>/dev/null; then
+    kill -TERM "$(cat "$_adv_pid")" 2>/dev/null   # restart: picks up a changed catalogs folder
+    sleep 1
+  fi
+  nohup "${AIRLOCK_PYTHON:-python3}" "$ROOT/tools/advertise_galleries.py" \
+    > "$LOGS/advertise-galleries.log" 2>&1 &
+  echo $! > "$_adv_pid"
+  ok "galleries announced on the local network for Airlock TV"
+else
+  warn "no dns-sd or avahi-publish-service: Airlock TV cannot discover galleries"
+fi
 start_pod frontend        frontend        "$URL_FRONTEND"
 
 echo

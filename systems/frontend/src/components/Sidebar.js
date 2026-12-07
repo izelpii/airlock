@@ -32,6 +32,7 @@ import {
   cilTrash,
   cilFace,
   cilSwapHorizontal,
+  cilContrast,
   cilLayers,
 } from '@coreui/icons';
 import './Sidebar.css';
@@ -248,6 +249,13 @@ const AppSidebar = ({ visible, setVisible }) => {
               Search
             </MenuItem>
             <MenuItem
+              active={location.pathname === '/search/image'}
+              icon={<CIcon icon={cilImage} style={{ width: '18px', height: '18px' }} />}
+              onClick={() => handleNavigation('/search/image')}
+            >
+              Reverse image search
+            </MenuItem>
+            <MenuItem
               active={location.pathname.startsWith('/saved-searches')}
               icon={<CIcon icon={cilBookmark} style={{ width: '18px', height: '18px' }} />}
               onClick={() => handleNavigation('/saved-searches')}
@@ -286,6 +294,7 @@ const AppSidebar = ({ visible, setVisible }) => {
             defaultOpen={
               location.pathname.startsWith('/identify-people') ||
               location.pathname.startsWith('/identify-groups') ||
+              location.pathname.startsWith('/similar-people') ||
               location.pathname.startsWith('/identify-pets')
             }
           >
@@ -302,6 +311,13 @@ const AppSidebar = ({ visible, setVisible }) => {
               onClick={() => handleNavigation('/identify-groups')}
             >
               Identify groups
+            </MenuItem>
+            <MenuItem
+              active={location.pathname === '/similar-people'}
+              icon={<CIcon icon={cilContrast} style={{ width: '18px', height: '18px' }} />}
+              onClick={() => handleNavigation('/similar-people')}
+            >
+              Similar people
             </MenuItem>
             <MenuItem
               active={location.pathname === '/identify-pets'}
@@ -347,8 +363,7 @@ const AppSidebar = ({ visible, setVisible }) => {
               location.pathname.startsWith('/content-report') ||
               location.pathname.startsWith('/removed-files') ||
               location.pathname.startsWith('/import-progress') ||
-              location.pathname.startsWith('/catalog-files') ||
-              location.pathname.startsWith('/workflow-executions')
+              location.pathname.startsWith('/catalog-files')
             }
           >            <MenuItem
               active={location.pathname === '/content-report'}
@@ -368,13 +383,6 @@ const AppSidebar = ({ visible, setVisible }) => {
               onClick={() => handleNavigation('/catalog-files')}
             >
               Files
-            </MenuItem>
-            <MenuItem
-              active={location.pathname === '/workflow-executions'}
-              icon={<CIcon icon={cilTask} style={{ width: '18px', height: '18px' }} />}
-              onClick={() => handleNavigation('/workflow-executions')}
-            >
-              Workflow Executions
             </MenuItem>
             <MenuItem
               active={location.pathname === '/import-progress'}

@@ -322,7 +322,7 @@ const Dashboard = () => {
   const attention = [
     live.failed_7d > 0 && {
       icon: cilXCircle, color: STATUS.critical, n: live.failed_7d,
-      label: 'workflow runs failed or interrupted in the last 7 days', to: '/workflow-executions',
+      label: 'workflow runs failed or interrupted in the last 7 days', to: '/workflows?tab=executions',
     },
     live.alerts?.critical > 0 && {
       icon: cilXCircle, color: STATUS.critical, n: live.alerts.critical,

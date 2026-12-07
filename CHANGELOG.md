@@ -12,8 +12,93 @@ not have, the **patch** with a fix or any other change to what it does, and the
 such as added documentation; it counts from the release it sits on.
 
 
+## 6.19
+
+- **v6.19.4** (2026-12-06) — Tests use generic names and addresses
+- **v6.19.3** (2026-12-06) — Similar people: each face links to its photo
+- **v6.19.2** (2026-12-06) — Identify people: each face links to its photo
+- **v6.19.1** (2026-12-06) — Identify people: Candidates and AI tags as tabs
+- **v6.19.0** (2026-12-06) — Similar people: a second look at faces that could be either of two people
+
+## 6.18
+
+- **v6.18.0** (2026-12-05) — AI face tags: the model's best guesses, kept apart from yours
+
+## 6.17
+
+- **v6.17.10** (2026-12-04) — Workflows: the queue on the left, Pipeline and Executions tabs
+- **v6.17.9** (2026-12-04) — The Map's event links open in a new tab
+- **v6.17.8** (2026-12-04) — Album cards' Transfer and Mass transfer open the Transfers tabs
+- **v6.17.7** (2026-12-04) — Sending moves to the Transfers page
+- **v6.17.6** (2026-12-04) — Re-rank's per-photo step reads only rows that can win
+- **v6.17.5** (2026-12-04) — Match Faces no longer locks the catalog while it deduplicates
+- **v6.17.4** (2026-12-04) — A busy catalog no longer freezes a wormhole transfer
+- **v6.17.3** (2026-12-03) — Transfers page: history on the left, tabs on the right
+- **v6.17.2** (2026-12-03) — Photos moved away can be moved back
+- **v6.17.1** (2026-12-03) — A filter is enough to search
+- **v6.17.0** (2026-12-02) — Search by the day photos were added
+
+## 6.16
+
+- **v6.16.2** (2026-12-02) — Naming a face no longer fails while Identify people catches up
+- **v6.16.1** (2026-12-02) — Reverse image search can be turned on for an existing catalog
+- **v6.16.0** (2026-12-02) — Event page in two columns; add an event or a video to an album
+
+## 6.15
+
+- **v6.15.0** (2026-12-02) — Add a photo to an album from Photos
+
+## 6.14
+
+- **v6.14.0** (2026-12-02) — Make an album from a saved search
+
+## 6.13
+
+- **v6.13.12** (2026-12-02) — Saved search, pet, person and location cards in the shared style; Upload is an icon
+- **v6.13.11** (2026-12-02) — User and event cards in the shared card style
+- **v6.13.10** (2026-12-02) — Catalog and deployment cards in the album cards' style
+- **v6.13.9** (2026-12-02) — Cleaner album cards, one colour for every album
+- **v6.13.8** (2026-12-02) — Large pages no longer stall for five seconds
+- **v6.13.7** (2026-12-01) — Photos opens in about a second, not six
+- **v6.13.6** (2026-12-01) — Cleaning after a move is ~15× faster, shows its progress, and survives a restart
+- **v6.13.5** (2026-11-30) — A drive that drops off mid-clean leaves nothing behind unseen
+- **v6.13.4** (2026-11-30) — Moving photos out of a large catalog no longer stalls
+- **v6.13.3** (2026-11-30) — Compare page laid out like Album Details
+- **v6.13.2** (2026-11-30) — Compare is a page
+- **v6.13.1** (2026-11-29) — Compare is on the catalog card
+- **v6.13.0** (2026-11-29) — Send an album to another catalog, and compare catalogs
+
+## 6.12
+
+- **v6.12.0** (2026-11-29) — Reverse image search
+
+## 6.11
+
+- **v6.11.1** (2026-11-29) — Every RAW format is imported as a photo
+- **v6.11.0** (2026-11-29) — Upload photos and videos from the browser
+
+## 6.10
+
+- **v6.10.4** (2026-11-28) — Card bands are soft gradients
+- **v6.10.3** (2026-11-28) — The thumbnail strip's scrollbar stays visible
+- **v6.10.2** (2026-11-28) — A map marker lists its events
+- **v6.10.1** (2026-11-28) — Card bands are a colour, not a picture
+- **v6.10.0** (2026-11-17) — A photo or video can be marked "date is wrong"
+
+## 6.9
+
+- **v6.9.2** (2026-11-17) — Photos in folders named by date are dated by the folder
+- **v6.9.1** (2026-11-12) — iPhone HDR videos play with the right colours on Apple TV
+- **v6.9.0** (2026-11-11) — Galleries announce themselves to Airlock TV
+
+## 6.8
+
+- **v6.8.1** (2026-11-11) — The video migration leaves Live Photo clips alone
+- **v6.8.0** (2026-11-11) — A player API for TV apps
+
 ## 6.7
 
+- **v6.7.3** (2026-11-11) — Every published video plays; videos carry their length
 - **v6.7.2** (2026-11-05) — Date changes rebuild events overnight; Photos finds re-dated photos
 - **v6.7.1** (2026-11-05) — Re-rank no longer locks the catalog; scheduled backups run again
 - **v6.7.0** (2026-11-05) — Saved searches get a tool panel; Change date

@@ -24,13 +24,22 @@ import { API_HOST } from '../config';
 
 // The URL parameters that make up a search (and are saved with one).
 const KEYS = ['q', 'person', 'person_mode', 'pet', 'date', 'from', 'to', 'on', 'location',
-  'type', 'camera', 'unnamed_faces', 'has_gps', 'duplicates', 'removed', 'sort', 'dir'];
+  'type', 'camera', 'unnamed_faces', 'has_gps', 'date_invalid', 'date_source', 'duplicates', 'removed',
+  'added_from', 'added_to', 'tzo', 'sort', 'dir', 'tags'];
 
 const LABEL = {
   person: 'Person', pet: 'Pet', date: 'Date', from: 'From', to: 'To', on: 'On this day',
   location: 'Place', type: 'Type', camera: 'Camera', unnamed_faces: 'Unnamed faces',
   has_gps: 'GPS', removed: 'Including removed', duplicates: 'Duplicates hidden',
+  date_invalid: 'Date', date_source: 'Date', added_from: 'Added from', added_to: 'Added to',
+  tags: 'Human tags only',
 };
+
+// file_contents.master_datetime_source values, for the "Date came from" filter.
+const DATE_SOURCES = [
+  ['exif', 'The camera (EXIF)'], ['directory', 'The folder name'], ['filename', 'The file name'],
+  ['filesystem', "The file's timestamp (a guess)"], ['system', 'The import day'], ['manual', 'Set by hand'],
+];
 
 const fmtBytes = (b) => {
   if (!b) return '';
@@ -140,19 +149,48 @@ const Search = () => {
     setParams(next);
   };
 
+  // The day a file was added, in the searcher's time zone: added_at is UTC, so
+  // the offset goes along (tzo, minutes as getTimezoneOffset gives it) and is
+  // saved with the search. Choosing only a first day means that one day.
+  const setAdded = (key, value) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value); else next.delete(key);
+    if (key === 'added_from' && value && !next.get('added_to')) next.set('added_to', value);
+    if (next.get('added_from') || next.get('added_to')) {
+      next.set('tzo', String(new Date().getTimezoneOffset()));
+    } else {
+      next.delete('tzo');
+    }
+    setParams(next);
+  };
+
   const submit = (e) => {
     e.preventDefault();
     setParam('q', box.trim());
   };
 
-  const chips = KEYS.filter((k) => !['q', 'sort', 'dir', 'person_mode'].includes(k) && params.get(k))
+  const addedOneDay = params.get('added_from') && params.get('added_from') === params.get('added_to');
+  const chips = KEYS.filter((k) => !['q', 'sort', 'dir', 'person_mode', 'tzo'].includes(k) && params.get(k))
+    .filter((k) => !(addedOneDay && k === 'added_to'))
     .map((k) => {
+      if (k === 'added_from' || k === 'added_to') {
+        const clear = () => {
+          const next = new URLSearchParams(params);
+          next.delete(k);
+          if (addedOneDay) next.delete('added_to');
+          if (!next.get('added_from') && !next.get('added_to')) next.delete('tzo');
+          setParams(next);
+        };
+        return { k, clear, text: addedOneDay ? `Added on: ${params.get(k)}` : `${LABEL[k]}: ${params.get(k)}` };
+      }
       let v = params.get(k);
       if (k === 'person') v = v.split(',').map((id) => people.find((p) => String(p.id) === id)?.name || id).join(' + ');
       if (k === 'pet') v = v.split(',').map((id) => pets.find((p) => String(p.id) === id)?.name || id).join(' + ');
       if (k === 'location') v = places.find((p) => String(p.id) === v)?.name || v;
-      if (['removed', 'duplicates', 'unnamed_faces'].includes(k)) v = '';
+      if (['removed', 'duplicates', 'unnamed_faces', 'tags'].includes(k)) v = '';
       if (k === 'has_gps') v = v === '1' ? 'has GPS' : 'no GPS';
+      if (k === 'date_invalid') v = v === '1' ? 'marked wrong' : 'not marked wrong';
+      if (k === 'date_source') v = `from ${(DATE_SOURCES.find(([key]) => key === v) || [v, v])[1].toLowerCase()}`;
       return { k, text: `${LABEL[k]}${v ? `: ${v}` : ''}` };
     });
 
@@ -292,6 +330,13 @@ const Search = () => {
                 </CFormSelect>
                 <CFormCheck className="mt-1" label="any of them (not all)" checked={params.get('person_mode') === 'any'}
                             onChange={(e) => setParam('person_mode', e.target.checked ? 'any' : '')} />
+                {/* People are found by human AND AI tags while AI tags are on;
+                    this restricts to tags people gave (ai-face-tags-spec.md 9.2). */}
+                {activeCatalog?.ai_tags_mode === 'on' && (
+                  <CFormCheck id="search-human-tags" className="mt-1" label="Human tags only"
+                              checked={params.get('tags') === 'human'}
+                              onChange={(e) => setParam('tags', e.target.checked ? 'human' : '')} />
+                )}
               </CCol>
               <CCol md={2}>
                 <CFormLabel className="small mb-1">Pet</CFormLabel>
@@ -325,6 +370,15 @@ const Search = () => {
                               onChange={(e) => setParam('to', e.target.value)} />
                 </div>
               </CCol>
+              <CCol md={3}>
+                <CFormLabel className="small mb-1">Added to the catalog (a day, or between)</CFormLabel>
+                <div className="d-flex gap-1">
+                  <CFormInput size="sm" type="date" value={params.get('added_from') || ''} data-testid="filter-added-from"
+                              onChange={(e) => setAdded('added_from', e.target.value)} />
+                  <CFormInput size="sm" type="date" value={params.get('added_to') || ''} data-testid="filter-added-to"
+                              onChange={(e) => setAdded('added_to', e.target.value)} />
+                </div>
+              </CCol>
               <CCol md={2}>
                 <CFormLabel className="small mb-1">Type</CFormLabel>
                 <CFormSelect size="sm" value={params.get('type') || ''} onChange={(e) => setParam('type', e.target.value)}>
@@ -346,6 +400,23 @@ const Search = () => {
                   <option value="">Either</option>
                   <option value="1">Has GPS</option>
                   <option value="0">No GPS</option>
+                </CFormSelect>
+              </CCol>
+              <CCol md={2}>
+                <CFormLabel className="small mb-1">Date is wrong</CFormLabel>
+                <CFormSelect size="sm" value={params.get('date_invalid') || ''} data-testid="filter-date-invalid"
+                             onChange={(e) => setParam('date_invalid', e.target.value)}>
+                  <option value="">Either</option>
+                  <option value="1">Marked wrong</option>
+                  <option value="0">Not marked</option>
+                </CFormSelect>
+              </CCol>
+              <CCol md={2}>
+                <CFormLabel className="small mb-1">Date came from</CFormLabel>
+                <CFormSelect size="sm" value={params.get('date_source') || ''} data-testid="filter-date-source"
+                             onChange={(e) => setParam('date_source', e.target.value)}>
+                  <option value="">Anywhere</option>
+                  {DATE_SOURCES.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
                 </CFormSelect>
               </CCol>
               <CCol md={2}>
@@ -381,7 +452,7 @@ const Search = () => {
                         style={{ fontWeight: 500, fontSize: '0.78rem' }}>
                   {c.text}
                   <CIcon icon={cilX} style={{ width: 11, height: 11, cursor: 'pointer' }}
-                         onClick={() => setParam(c.k, '')} />
+                         onClick={() => (c.clear ? c.clear() : setParam(c.k, ''))} />
                 </CBadge>
               ))}
             </div>
@@ -550,12 +621,25 @@ const Search = () => {
                     </CTableDataCell>
                     <CTableDataCell className="text-nowrap">
                       {fmtTaken(r.taken)}
+                      {r.date_invalid && (
+                        <CBadge color="warning" className="text-dark ms-1" style={{ fontSize: '0.65rem' }}
+                                title="A person marked this date as wrong">date wrong</CBadge>
+                      )}
                       {r.taken_source && !['exif', 'EXIF'].includes(r.taken_source) && (
                         <div className="text-body-secondary" style={{ fontSize: '0.72rem' }}>from {r.taken_source}</div>
                       )}
                     </CTableDataCell>
                     <CTableDataCell style={{ maxWidth: 220 }}>
-                      <div className="text-truncate">{[...r.people, ...r.pets].join(', ')}</div>
+                      <div className="text-truncate">
+                        {[...r.people, ...r.pets].join(', ')}
+                        {r.ai_people?.length > 0 && (
+                          <em className="text-body-secondary" data-testid="ai-people"
+                              title="The AI's guess - not tagged by a person">
+                            {r.people.length + r.pets.length > 0 ? ', ' : ''}
+                            {r.ai_people.join(', ')} (AI)
+                          </em>
+                        )}
+                      </div>
                       {r.unnamed_faces > 0 && (
                         <div className="text-body-secondary" style={{ fontSize: '0.72rem' }}>
                           + {r.unnamed_faces} unnamed face{r.unnamed_faces === 1 ? '' : 's'}

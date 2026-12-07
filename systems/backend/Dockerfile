@@ -156,7 +156,13 @@ USER appuser
 # Exactly ONE worker: workflow execution state and Socket.IO sessions live in
 # process memory, so a second worker would see neither.
 #
+# 32 threads, not 8: every open browser tab parks one thread in a Socket.IO
+# long-poll (see above), so with 5 tabs open 8 threads left 3 for real requests.
+# Opening Photos after Locations, Events or Videos then queued the calendar
+# behind that page's leftover work - ~6 s for a 0.65 s query. A parked poll only
+# waits, so the extra threads cost memory, not CPU.
+#
 # Long timeout: requests can kick off heavy catalog work before responding.
 CMD ["gunicorn", "--worker-class", "gthread", \
-     "--workers=1", "--threads=8", "--timeout=300", \
+     "--workers=1", "--threads=32", "--timeout=300", \
      "--bind=0.0.0.0:5000", "app:app"]

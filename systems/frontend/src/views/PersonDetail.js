@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   CCard,
   CCardBody,
@@ -20,11 +20,13 @@ import {
   CAlert,
   CFormTextarea,
   CBadge,
+  CFormSwitch,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilArrowLeft, cilTrash, cilStar, cilX, cilPencil, cilCheck } from '@coreui/icons';
 import CreatableSelect from 'react-select/creatable';
 import api, { faceDetectionAPI, tagAPI, peopleCategoryAPI } from '../services/api';
+import { useCatalog } from '../context/CatalogContext';
 import { API_HOST, PEOPLE_PHOTOS_BASE_URL, galleryThumbUrl } from '../config';
 
 // ── Birthday helpers ──────────────────────────────────────────────────────────
@@ -366,6 +368,18 @@ const TagInput = ({ catalogId, value, onChange }) => {
 
 const PersonDetail = () => {
   const { catalogId, personId } = useParams();
+  // A person's page is their ground truth: human tags only, unless asked to
+  // include the AI's guesses too (?ai=1; ai-face-tags-spec.md 9.3).
+  const { activeCatalog } = useCatalog();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const aiOn = activeCatalog?.ai_tags_mode === 'on'
+    && String(activeCatalog?.id) === String(catalogId);
+  const includeAi = aiOn && searchParams.get('ai') === '1';
+  const setIncludeAi = (on) => {
+    const next = new URLSearchParams(searchParams);
+    if (on) next.set('ai', '1'); else next.delete('ai');
+    setSearchParams(next, { replace: true });
+  };
   const navigate = useNavigate();
   const [person, setPerson] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -462,7 +476,7 @@ const PersonDetail = () => {
     const seq = ++galleryRequest.current;
     setGalleryLoading(true);
     faceDetectionAPI.getPersonDetectedPhotosPage(catalogId, personId, {
-      year: selectedYear, limit: pageSize, offset: start,
+      year: selectedYear, limit: pageSize, offset: start, includeAi,
     }).then((r) => {
       if (seq !== galleryRequest.current) return;
       setDetectedPage({ photos: r.data.photos || [], total: r.data.total || 0 });
@@ -473,7 +487,7 @@ const PersonDetail = () => {
     }).finally(() => {
       if (seq === galleryRequest.current) setGalleryLoading(false);
     });
-  }, [catalogId, personId, person, selectedYear, galleryPage, pageSize]);
+  }, [catalogId, personId, person, selectedYear, galleryPage, pageSize, includeAi]);
 
   // A different year starts at the first page.
   useEffect(() => { setGalleryPage(0); }, [selectedYear]);
@@ -659,6 +673,7 @@ const PersonDetail = () => {
       fileId: p.file_id,
       characteristic: p.characteristic,
       isDetected: true,
+      isAi: p.tag === 'ai',
     })),
     ...uploadedHere.map(p => ({
       key: `yr-${p.id}`,
@@ -891,6 +906,10 @@ const PersonDetail = () => {
                 {galleryTotal > 0 && (
                   <CBadge color="secondary" className="ms-1">{galleryTotal.toLocaleString()}</CBadge>
                 )}
+                {aiOn && (
+                  <CFormSwitch id="person-include-ai" className="ms-2 mb-0" label="Include AI tags"
+                               checked={includeAi} onChange={(e) => setIncludeAi(e.target.checked)} />
+                )}
               </div>
               {/* Pagination controls */}
               {totalGalleryPages > 1 && (
@@ -978,12 +997,23 @@ const PersonDetail = () => {
                               Profile
                             </div>
                           )}
+                          {photo.isAi && (
+                            <div data-testid="ai-photo" title="Found by an AI tag, not tagged by a person"
+                                 style={{
+                                   position: 'absolute', top: 8, right: 8,
+                                   background: 'rgba(255,255,255,0.9)', color: '#6f42c1',
+                                   border: '1px dashed #6f42c1', padding: '1px 6px', borderRadius: 4,
+                                   fontSize: '0.7rem', fontWeight: 600,
+                                 }}>
+                              AI
+                            </div>
+                          )}
                         </div>
                         <CCardBody className="p-2">
                           <small className="text-muted d-block text-truncate" title={photo.name}>
                             {photo.name}
                           </small>
-                          {photo.isDetected && !photo.isProfilePhoto && (
+                          {photo.isDetected && !photo.isProfilePhoto && !photo.isAi && (
                             <CButton
                               color="warning"
                               variant="outline"

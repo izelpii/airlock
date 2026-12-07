@@ -22,6 +22,7 @@ import {
   AlbumEditorTools,
 } from './views/AlbumEditor';
 import Catalogs from './views/Catalogs';
+import CompareCatalogs from './views/CompareCatalogs';
 import Operations from './views/Operations';
 import ContentReport from './views/ContentReport';
 import Alerts from './views/Alerts';
@@ -33,12 +34,14 @@ import PetDetail from './views/PetDetail';
 import IdentifyPets from './views/IdentifyPets';
 import ConfirmFaceDetections from './views/ConfirmFaceDetections';
 import IdentifyGroups from './views/IdentifyGroups';
+import SimilarPeople from './views/SimilarPeople';
 import Locations from './views/Locations';
 import LocationsMap from './views/LocationsMap';
 import CalendarView from './views/CalendarView';
 import Search from './views/Search';
 import SavedSearches from './views/SavedSearches';
 import SavedSearch from './views/SavedSearch';
+import ReverseImageSearch from './views/ReverseImageSearch';
 import LocationDetail from './views/LocationDetail';
 import Events from './views/Events';
 import EventDetail from './views/EventDetail';
@@ -51,7 +54,6 @@ import Admin from './views/Admin';
 import UserSettings from './views/UserSettings';
 import SiteSettings from './views/SiteSettings';
 import Contents from './views/Contents';
-import WorkflowExecutions from './views/WorkflowExecutions';
 import Users from './views/Users';
 
 /**
@@ -140,10 +142,12 @@ function AppShell() {
                 <Route path="/videos/:catalogId/:fileId" element={<Videos />} />
                 <Route path="/identify-people" element={<ConfirmFaceDetections />} />
                 <Route path="/identify-groups" element={<IdentifyGroups />} />
+                <Route path="/similar-people" element={<SimilarPeople />} />
                 <Route path="/locations" element={<Locations />} />
                 <Route path="/locations-map" element={<LocationsMap />} />
                 <Route path="/calendar-view" element={<CalendarView />} />
                 <Route path="/search" element={<Search />} />
+                <Route path="/search/image" element={<ReverseImageSearch />} />
                 <Route path="/saved-searches" element={<SavedSearches />} />
                 <Route path="/saved-searches/:id" element={<SavedSearch />} />
                 <Route path="/locations/:catalogId/:locationId" element={<LocationDetail />} />
@@ -155,6 +159,7 @@ function AppShell() {
                 <Route path="/events/:catalogId/:eventId/dates" element={<EventDateEditor />} />
                 <Route path="/catalogs/:catalogId/photos/:photoId" element={<PhotoDetail />} />
                 <Route path="/catalogs" element={<Catalogs />} />
+                <Route path="/catalogs/compare" element={<CompareCatalogs />} />
                 <Route path="/operations" element={<Operations />} />
                 <Route path="/content-report" element={<ContentReport />} />
                 <Route path="/alerts" element={<Alerts />} />
@@ -165,7 +170,8 @@ function AppShell() {
                     than becoming unreachable. */}
                 <Route path="/contents" element={<Navigate to="/content-report" replace />} />
                 <Route path="/catalog-files" element={<Contents />} />
-                <Route path="/workflow-executions" element={<WorkflowExecutions />} />
+                {/* The report became the Workflows page's Executions tab. */}
+                <Route path="/workflow-executions" element={<Navigate to="/workflows?tab=executions" replace />} />
                 <Route path="/admin" element={<Admin />} />
                 <Route path="/users" element={<Users />} />
                 {/* /storage is gone: storage routes are shown beside the open

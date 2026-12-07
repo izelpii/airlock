@@ -62,6 +62,16 @@ KNOWN_DIFFERENCES = {
         'than running it, so the container path is an unexpanded variable here '
         'while the manifest spells it out. STORAGE_ROOT_CONTAINER defaults to '
         '/storage in deploy/airlock-env.sh and both launchers agree in fact',
+    # The gateway's -p flags live in NETWORK_ARGS, chosen by GATEWAY_NETWORK,
+    # because on Linux it runs with --network=host and publishes nothing:
+    # nginx binds 80 and 443 itself. GATEWAY_NETWORK=publish passes exactly
+    # these two -p flags, so the ports agree with the manifest in either mode.
+    ('gateway', 'port', '80'):
+        'NOT drift - start-podman.sh publishes it via NETWORK_ARGS '
+        '(GATEWAY_NETWORK=publish) or binds it directly (host network)',
+    ('gateway', 'port', '443'):
+        'NOT drift - start-podman.sh publishes it via NETWORK_ARGS '
+        '(GATEWAY_NETWORK=publish) or binds it directly (host network)',
 }
 
 # Two differences that looked real and are not, recorded so they are not added

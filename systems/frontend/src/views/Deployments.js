@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   CContainer, CCard, CCardBody, CCardHeader, CButton, CAlert, CSpinner,
-  CBadge, CModal, CModalHeader, CModalTitle, CModalBody, CModalFooter,
+  CModal, CModalHeader, CModalTitle, CModalBody, CModalFooter,
   CForm, CFormLabel, CFormInput, CFormTextarea, CFormCheck, CRow, CCol,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
@@ -10,7 +10,9 @@ import {
   cilSync, cilImage,
 } from '@coreui/icons';
 import { deploymentAPI, albumAPI } from '../services/api';
-import CardBand, { CARD_TOP_CORNERS } from '../components/CardBand';
+import {
+  CardHead, CardField, StatusPill, cardChromeStyle,
+} from '../components/CardChrome';
 import { ServerLine, ServersModal } from '../components/PublishServers';
 import { useCatalog } from '../context/CatalogContext';
 
@@ -63,12 +65,7 @@ function urlsFor(catalogSlug, slug) {
 }
 
 const Field = ({ label, children }) => (
-  <div className="mb-2">
-    <CFormLabel className="small fw-semibold mb-1">{label}</CFormLabel>
-    <div style={{ fontSize: '0.82rem', color: '#495057', wordBreak: 'break-all' }}>
-      {children}
-    </div>
-  </div>
+  <CardField label={label} breakAll>{children}</CardField>
 );
 
 // The link a recipient will actually open, shown whole - catalog segment
@@ -96,19 +93,9 @@ const DeploymentLink = ({ url, title }) => {
   );
 };
 
-// The band across the top of a card: the decorator the backend picked for this
-// deployment when it was created ("theme1/cardDeco7", one of 20 in
-// public/theme1/, 720x100 - the band at 2x), with the kind of card written on
-// it. In colour while the deployment is enabled, its black-and-white twin
-// (cardDeco<n>bw.png) while not. A deployment served before it had one falls
-// back to a pick derived from its id, so the card never reshuffles.
-const DECOR_FALLBACK_THEME = 'theme1';
-const DECOR_FALLBACK_COUNT = 20;
-const decorFor = (deployment) => {
-  const base = deployment?.decorator
-    || `${DECOR_FALLBACK_THEME}/cardDeco${(Number(deployment?.id) || 0) % DECOR_FALLBACK_COUNT + 1}`;
-  return `${base}${deployment?.enabled === false ? 'bw' : ''}.png`;
-};
+// The top of the card is CardChrome's: the deployment colour, or grey while
+// the deployment is disabled. The decorator the backend still picks for each
+// deployment is no longer drawn.
 
 // As wide as a catalog card (CatalogList.js), open or closed, so the two pages
 // line up.
@@ -260,10 +247,10 @@ const DeploymentAlbums = ({ catalogId, deployment, albums, onChanged }) => {
 // The back of the card: only the sizes a bundle carries.
 const DeploymentPackFace = ({ catalogId, deployment, onChanged, onClose }) => (
   <>
-    <CCardHeader className="bg-primary text-white d-flex justify-content-between
+    <CCardHeader className="bg-white d-flex justify-content-between
                             align-items-center py-2">
-      <strong style={{ fontSize: '0.9rem' }}>What to pack</strong>
-      <CButton color="link" size="sm" className="p-0 text-white" onClick={onClose}>
+      <strong style={{ fontSize: '0.95rem', color: '#212529' }}>What to pack</strong>
+      <CButton color="link" size="sm" className="p-0 text-secondary" onClick={onClose}>
         <CIcon icon={cilX} />
       </CButton>
     </CCardHeader>
@@ -299,60 +286,61 @@ const DeploymentCard = ({
           <div style={{
             position: 'absolute', inset: 0, backfaceVisibility: 'hidden',
           }}>
-            <CCard className="h-100 shadow-sm d-flex flex-column"
-                   style={{ width: '100%', overflow: 'hidden', ...CARD_TOP_CORNERS }}>
-              <CardBand image={decorFor(deployment)} label="deployment" />
-              <CCardHeader
-                className="d-flex justify-content-between align-items-start"
-                style={{ minHeight: '64px', flexShrink: 0 }}
-              >
-                <div className="me-2 overflow-hidden">
-                  <div className="fw-semibold text-truncate d-flex align-items-center gap-2">
-                    <CIcon
-                      icon={deployment.has_password ? cilLockLocked : cilLockUnlocked}
-                      style={{ width: 14, height: 14, flexShrink: 0 }}
-                      title={deployment.has_password
-                        ? 'Password protected'
-                        : 'Public — anyone with the link can view it'}
-                    />
-                    {deployment.name}
-                  </div>
-                  <div className="mt-1 d-flex gap-1 flex-wrap">
-                    <CBadge color="secondary" style={{ fontSize: '0.7rem' }}>
+            <CCard className="h-100 d-flex flex-column"
+                   style={{ width: '100%',
+                            ...cardChromeStyle('deployment',
+                                               { muted: deployment.enabled === false }) }}>
+              <CardHead
+                kind="deployment"
+                muted={deployment.enabled === false}
+                title={deployment.name}
+                icon={(
+                  <CIcon
+                    icon={deployment.has_password ? cilLockLocked : cilLockUnlocked}
+                    style={{ width: 15, height: 15, flexShrink: 0, color: '#868e96' }}
+                    title={deployment.has_password
+                      ? 'Password protected'
+                      : 'Public — anyone with the link can view it'}
+                  />
+                )}
+                actions={(
+                  <>
+                    <CButton color="danger" variant="ghost" size="sm" className="me-1"
+                             title="Delete deployment" onClick={() => onDelete(deployment)}>
+                      <CIcon icon={cilTrash} />
+                    </CButton>
+                    <CButton color="secondary" variant="ghost" size="sm" className="me-1"
+                             title="Rewrite the published folder from the database"
+                             onClick={() => onRepublish(deployment)}>
+                      <CIcon icon={cilSync} />
+                    </CButton>
+                    <CButton color="success" variant="ghost" size="sm" className="me-1"
+                             title="What to pack"
+                             onClick={() => setFlipped(true)}>
+                      <CIcon icon={cilBriefcase} />
+                    </CButton>
+                    <CButton color="info" variant="ghost" size="sm"
+                             title="Edit deployment" onClick={() => onEdit(deployment)}>
+                      <CIcon icon={cilPencil} />
+                    </CButton>
+                  </>
+                )}
+                meta={(
+                  <>
+                    <span className="me-1">
                       {deployment.album_count} album{deployment.album_count === 1 ? '' : 's'}
-                    </CBadge>
-                    {!deployment.enabled && (
-                      <CBadge color="dark" style={{ fontSize: '0.7rem' }}>disabled</CBadge>
-                    )}
+                    </span>
+                    {!deployment.enabled && <StatusPill>disabled</StatusPill>}
                     {!deployment.published && (
-                      <CBadge color="warning" style={{ fontSize: '0.7rem' }}>not on disk</CBadge>
+                      <StatusPill colour="#b07d00" border="#f0c36d">not on disk</StatusPill>
                     )}
-                  </div>
-                </div>
-                <div className="d-flex flex-shrink-0">
-                  <CButton color="danger" variant="ghost" size="sm" className="me-1"
-                           title="Delete deployment" onClick={() => onDelete(deployment)}>
-                    <CIcon icon={cilTrash} />
-                  </CButton>
-                  <CButton color="secondary" variant="ghost" size="sm" className="me-1"
-                           title="Rewrite the published folder from the database"
-                           onClick={() => onRepublish(deployment)}>
-                    <CIcon icon={cilSync} />
-                  </CButton>
-                  <CButton color="success" variant="ghost" size="sm" className="me-1"
-                           title="What to pack"
-                           onClick={() => setFlipped(true)}>
-                    <CIcon icon={cilBriefcase} />
-                  </CButton>
-                  <CButton color="info" variant="ghost" size="sm"
-                           title="Edit deployment" onClick={() => onEdit(deployment)}>
-                    <CIcon icon={cilPencil} />
-                  </CButton>
-                </div>
-              </CCardHeader>
+                  </>
+                )}
+              />
 
-              <CCardBody className="d-flex flex-column"
-                         style={{ padding: '0.75rem', overflowY: 'auto', minHeight: 0 }}>
+              <CCardBody className="d-flex flex-column border-top"
+                         style={{ padding: '10px 12px 10px 16px', overflowY: 'auto',
+                                  minHeight: 0 }}>
                 {/* Albums lead: what a deployment CONTAINS is the thing being
                     looked for, and they are ticked in and out right here - adding
                     one is the thing done most often, and it republishes on its
@@ -408,8 +396,8 @@ const DeploymentCard = ({
             position: 'absolute', inset: 0, backfaceVisibility: 'hidden',
             transform: 'rotateY(180deg)',
           }}>
-            <CCard className="h-100 shadow-sm border-primary d-flex flex-column"
-                   style={{ width: '100%', overflow: 'hidden', ...CARD_TOP_CORNERS }}>
+            <CCard className="h-100 d-flex flex-column"
+                   style={{ width: '100%', ...cardChromeStyle('deployment') }}>
               {/* Mounted only while flipped: otherwise every card's pack face
                   would be live in the DOM at once. */}
               {flipped && (

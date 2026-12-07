@@ -94,10 +94,19 @@ WORKFLOW_WRITE_SETS = {
         'ai_pet_contents', 'pet_similarity_scores', 'pet_detections'},
     'pe_cluster_pets.py': {
         'pet_clusters', 'pet_cluster_members'},
+    # Its own file: nothing in workflow_results.db, so it runs beside anything.
+    # 'embeddings.db' is a pseudo-table no other workflow writes.
+    'ai_index_images.py': {'embeddings.db'},
+    # face_ai_tags: Phase 4 builds the AI tags (ai-face-tags-spec.md 5).
+    # similar_people_items: Phase 5 builds the Similar people list
+    # (similar-people-spec.md 5). face_identity_checks is written only by people.
+    # face_detections stays although nothing here writes it any more (the old
+    # auto-confirm did): the run reads every face, and a detection pass deleting
+    # faces underneath it would leave scores and AI tags for faces that are gone.
     'ai_contextual_recognition_workflow.py': {
         'face_similarity_scores', 'face_similarity_scores_audit', 'person_cooccurrence',
-        'face_clusters', 'face_cluster_members', 'auto_tag_audit',
-        'face_detections', 'file_contents'},
+        'face_clusters', 'face_cluster_members', 'face_ai_tags',
+        'similar_people_items', 'face_detections', 'file_contents'},
 }
 
 
@@ -151,6 +160,8 @@ WORKFLOW_STOP_MODES = {
     # twice.
     'pe_identify_pets.py': 'item',
     'pe_cluster_pets.py': 'item',
+    # Commits one batch of vectors at a time to embeddings.db.
+    'ai_index_images.py': 'item',
 }
 
 # Why a workflow refuses to stop, in words a user can act on.

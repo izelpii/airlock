@@ -1,0 +1,59 @@
+# Podman Kubernetes pod manifest for the image-vector service.
+#
+# Build the image first (from the repository root):
+#   podman build --ignorefile systems/backend-clip/.dockerignore \
+#                -f systems/backend-clip/Dockerfile \
+#                -t backend-clip systems/backend-clip/
+#
+# Run with:
+#   podman play kube systems/backend-clip/backend-clip-pod.yaml
+#
+# Tear down with:
+#   podman play kube --down systems/backend-clip/backend-clip-pod.yaml
+#
+# See documentation/specs/reverseImageSearch-spec.md section 4.
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backend-clip
+  labels:
+    app: backend-clip
+spec:
+  containers:
+    - name: backend-clip
+      image: localhost/backend-clip:latest
+
+      ports:
+        - containerPort: 5007
+          hostPort: 5007
+          protocol: TCP
+
+      env:
+        # How many inferences at once.
+        - name: CLIP_CONCURRENCY
+          value: "2"
+
+        # onnxruntime threads per inference. 2 x 4 is all eight cores of an
+        # 8-core host during a backfill.
+        - name: CLIP_ORT_THREADS
+          value: "4"
+
+      volumeMounts:
+        # The ONNX image model and its JSON, from tools/export_image_model.py. A
+        # missing model makes /embed answer 503; /health says which file.
+        - name: clip-weights
+          mountPath: /app/weights
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        readOnlyRootFilesystem: false
+        allowPrivilegeEscalation: false
+
+  volumes:
+    - name: clip-weights
+      hostPath:
+        path: ./weights
+        type: DirectoryOrCreate

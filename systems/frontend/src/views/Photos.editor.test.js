@@ -16,6 +16,7 @@ jest.mock('../services/api', () => {
   return {
     __esModule: true,
     default: { get: ok([]), post: ok({}), put: ok({}), delete: ok({}) },
+    albumAPI: new Proxy({}, { get: () => ok([]) }),
     photoAPI: {
       calendar: ok({ days: [[2026, 9, 25, 1]] }),
       getScope: (catalogId, params = {}) => Promise.resolve({

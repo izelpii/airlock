@@ -22,7 +22,7 @@ ok()   { printf "  \033[32m✓\033[0m %s\n" "$1"; }
 warn() { printf "  \033[33m!\033[0m %s\n" "$1"; }
 
 echo "── Pods ─────────────────────────────────────────────────────────────────"
-for s in frontend album-gallery backend backend-albums backend-vision backend-pets \
+for s in frontend album-gallery backend backend-albums backend-vision backend-pets backend-clip \
          backend-geoloc backend-deepface backend-transcode gateway; do
   yaml="$SYSTEMS/$s/${s}-pod.yaml"
   # The start-podman.sh scripts use `podman run`, not `podman play kube`, so the
@@ -62,6 +62,8 @@ stop_native() { # stop_native <name> <fallback pkill pattern>
 # process's command line to match on. transcode: by its app directory.
 stop_native backend-deepface "gunicorn.*:5001.*app:app|gunicorn.*app:app.*5001"
 stop_native backend-transcode "gunicorn.*backend-transcode|backend-transcode/venv/bin/python.*gunicorn|gunicorn.*:5004.*app:app"
+# Airlock TV discovery (tools/advertise_galleries.py): withdraws every announcement.
+stop_native advertise-galleries "tools/advertise_galleries.py"
 echo
 ok "All stopped."
 

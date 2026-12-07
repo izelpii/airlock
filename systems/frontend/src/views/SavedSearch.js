@@ -2,14 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   CAlert, CBadge, CButton, CCard, CCardBody, CCol, CContainer, CDropdown, CDropdownItem, CDropdownMenu,
-  CDropdownToggle, CFormCheck, CFormInput, CFormTextarea, CRow, CSpinner,
+  CDropdownToggle, CFormCheck, CFormInput, CFormLabel, CFormTextarea, CModal, CModalBody,
+  CModalFooter, CModalHeader, CModalTitle, CRow, CSpinner,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilArrowLeft, cilPencil, cilTrash } from '@coreui/icons';
 import { photoAPI, savedSearchAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
 import { API_HOST } from '../config';
-import { describeQuery } from './SavedSearches';
+import { describeQuery, rerunTarget } from './SavedSearches';
 import SavedSearchTools, { isVideoType } from '../components/SavedSearchTools';
 import useMarquee, { previewChecked } from '../hooks/useMarquee';
 import useDateBatch, { isTerminal } from '../hooks/useDateBatch';
@@ -21,7 +22,8 @@ import { describeEventsRebuild } from '../utils/eventsRebuild';
 //
 // Its photos and videos in a grid, as an Event's page shows its own; remove
 // some, rename it, run its search again (new matches can be added from there),
-// and the Operations menu - where "make it an album" will live. On the left,
+// and the Operations menu - Make an album turns it into a regular album, and it
+// leaves the saved searches (saved_searches.to_album). On the left,
 // the tool panel works on the selected photos (Change date).
 
 const PAGE = 60;
@@ -100,6 +102,9 @@ const SavedSearch = () => {
   // panel describes and re-dates selections that span pages (section 4.2).
   const [taken, setTaken] = useState(() => new Map());
   const [types, setTypes] = useState(() => new Map());
+  // And whether a person marked its date wrong (date_flags.py), for the tool
+  // panel's count and the grid's marker.
+  const [invalid, setInvalid] = useState(() => new Map());
   const [removedIds, setRemovedIds] = useState(() => new Set());
   const [selectingAll, setSelectingAll] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -107,11 +112,16 @@ const SavedSearch = () => {
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
   const [batchId, setBatchId] = useState(null);
+  // Make an album: the dialog's fields while it is open, null while closed.
+  const [albumForm, setAlbumForm] = useState(null);
+  const [makingAlbum, setMakingAlbum] = useState(false);
+  const [albumError, setAlbumError] = useState(null);
   const gridRef = useRef(null);
 
   const remember = useCallback((rows) => {
     setTaken((cur) => { const n = new Map(cur); rows.forEach((f) => n.set(f.file_id, f.taken)); return n; });
     setTypes((cur) => { const n = new Map(cur); rows.forEach((f) => n.set(f.file_id, f.file_type)); return n; });
+    setInvalid((cur) => { const n = new Map(cur); rows.forEach((f) => n.set(f.file_id, Boolean(f.date_invalid))); return n; });
   }, []);
 
   const load = useCallback(async () => {
@@ -218,11 +228,44 @@ const SavedSearch = () => {
     navigate('/saved-searches');
   };
 
+  const openMakeAlbum = () => {
+    setAlbumError(null);
+    setAlbumForm({ name: s.name, description: s.note || '' });
+  };
+
+  // The album is made and the saved search removed in one step on the server;
+  // there is no saved search to come back to, so this goes to Albums.
+  const makeAlbum = async () => {
+    if (!albumForm.name.trim()) { setAlbumError('The album needs a name.'); return; }
+    setMakingAlbum(true);
+    setAlbumError(null);
+    try {
+      await savedSearchAPI.toAlbum(catalogId, id, {
+        name: albumForm.name.trim(), description: albumForm.description,
+      });
+      navigate('/albums');
+    } catch (e) {
+      setAlbumError(e.response?.data?.error || 'Could not make the album.');
+      setMakingAlbum(false);
+    }
+  };
+
+  const rerun = s ? rerunTarget(s.query) : '/search';
   const runAgain = () => {
+    if (!rerun) return;
     savedSearchAPI.get(catalogId, id, { run: true }).catch(() => {});
+    if (rerun !== '/search') { navigate(rerun); return; }
     const next = new URLSearchParams(s.query || '');
     next.set('ss', id);
     navigate(`/search?${next.toString()}`);
+  };
+
+  // The server answers with every id the mark now covers, group members
+  // included; the grid's rows are updated in place, no reload needed.
+  const dateFlagsChanged = (ids, isInvalid) => {
+    setInvalid((cur) => { const n = new Map(cur); ids.forEach((fid) => n.set(fid, isInvalid)); return n; });
+    const touched = new Set(ids);
+    setFiles((cur) => cur.map((f) => (touched.has(f.file_id) ? { ...f, date_invalid: isInvalid } : f)));
   };
 
   const dateChangeStarted = (newBatchId) => {
@@ -256,6 +299,8 @@ const SavedSearch = () => {
             indexInPlace={indexInPlace}
             busy={busy}
             onDateChangeStarted={dateChangeStarted}
+            invalidById={invalid}
+            onDateFlagsChanged={dateFlagsChanged}
           />
         </CCol>
 
@@ -291,11 +336,17 @@ const SavedSearch = () => {
                     )}
                   </div>
                   <div className="d-flex gap-2 flex-wrap">
-                    <CButton size="sm" color="primary" onClick={runAgain}>Run again</CButton>
+                    {rerun ? (
+                      <CButton size="sm" color="primary" onClick={runAgain}>Run again</CButton>
+                    ) : (
+                      <span title="The uploaded picture was not kept, so this search cannot be run again.">
+                        <CButton size="sm" color="primary" disabled>Run again</CButton>
+                      </span>
+                    )}
                     <CDropdown>
                       <CDropdownToggle size="sm" color="secondary" variant="outline">Operations</CDropdownToggle>
                       <CDropdownMenu>
-                        <CDropdownItem disabled>Make an album - coming later</CDropdownItem>
+                        <CDropdownItem onClick={openMakeAlbum}>Make an album…</CDropdownItem>
                         <CDropdownItem onClick={async () => {
                           await savedSearchAPI.update(catalogId, id, { status: s.status === 'done' ? 'open' : 'done' });
                           load();
@@ -375,6 +426,11 @@ const SavedSearch = () => {
                      title={`${f.file_name}${f.removed_at ? ' (removed from the catalog)' : ''}`} onClick={() => open(f)}>
                   <img src={`${API_HOST}${f.thumbnail_url}`} alt="" loading="lazy" draggable={false}
                        style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 4, background: '#f1f3f5' }} />
+                  {f.date_invalid && (
+                    <CBadge color="warning" className="text-dark" data-testid="tile-date-wrong"
+                            style={{ position: 'absolute', bottom: 4, left: 4, fontSize: '0.6rem' }}
+                            title="Date marked as wrong">date wrong</CBadge>
+                  )}
                   {!f.removed_at && (
                     <div style={{ position: 'absolute', top: 4, left: 6 }} onClick={(e) => e.stopPropagation()}
                          onPointerDown={(e) => e.stopPropagation()}>
@@ -395,6 +451,36 @@ const SavedSearch = () => {
           </div>
         </CCol>
       </CRow>
+      <CModal visible={!!albumForm} onClose={() => !makingAlbum && setAlbumForm(null)} alignment="center">
+        <CModalHeader>
+          <CModalTitle>Make an album</CModalTitle>
+        </CModalHeader>
+        {albumForm && (
+          <CModalBody>
+            <p style={{ fontSize: '0.88rem' }}>
+              Its {s ? plural(s.file_count - (s.removed_count || 0), 'photo or video', 'photos and videos') : ''}
+              {' '}become a new album in Albums, in the order they were taken.
+              {' '}<strong>The saved search is then removed.</strong> The photos and videos stay
+              in the catalog.
+            </p>
+            {albumError && <CAlert color="danger" className="py-2">{albumError}</CAlert>}
+            <CFormLabel htmlFor="album-name">Album name</CFormLabel>
+            <CFormInput id="album-name" className="mb-3" value={albumForm.name} disabled={makingAlbum}
+                        onChange={(e) => setAlbumForm({ ...albumForm, name: e.target.value })} />
+            <CFormLabel htmlFor="album-description">Description</CFormLabel>
+            <CFormTextarea id="album-description" rows={2} value={albumForm.description}
+                           disabled={makingAlbum}
+                           onChange={(e) => setAlbumForm({ ...albumForm, description: e.target.value })} />
+          </CModalBody>
+        )}
+        <CModalFooter>
+          <CButton color="secondary" variant="outline" disabled={makingAlbum}
+                   onClick={() => setAlbumForm(null)}>Cancel</CButton>
+          <CButton color="primary" disabled={makingAlbum} onClick={makeAlbum}>
+            {makingAlbum ? <CSpinner size="sm" /> : 'Make album'}
+          </CButton>
+        </CModalFooter>
+      </CModal>
     </CContainer>
   );
 };

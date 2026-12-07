@@ -11,6 +11,7 @@ rebuild steps that use its own helpers (named-face crops, profile photos).
 import hashlib
 import os
 import shutil
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 
@@ -384,6 +385,39 @@ def rescan(conn, file_id):
         except Exception:
             pass                       # the column arrives with its workflow
     conn.commit()
+
+
+def forget_image_vector(target_dir, file_id):
+    """
+    Delete the photo's reverse-image-search vector (it measured the old pixels).
+
+    Returns True when the catalog has image search on, so the caller fires
+    images_changed and the index workflow measures the photo again. Keyed by
+    the primary, which owns the derivatives. Never raises.
+    """
+    import image_index
+    try:
+        db = os.path.join(target_dir, 'workflow_results.db')
+        conn = sqlite3.connect(db, timeout=30)
+        try:
+            row = conn.execute('SELECT g.primary_file_id FROM file_contents f '
+                               'JOIN image_groups g ON g.id = f.image_group_id '
+                               'WHERE f.id = ?', (file_id,)).fetchone()
+        except sqlite3.Error:
+            row = None
+        try:
+            on = conn.execute("SELECT value FROM catalog_properties "
+                              "WHERE key = 'image_search_enabled'").fetchone()
+        except sqlite3.Error:
+            on = None
+        finally:
+            conn.close()
+        primary = row[0] if row and row[0] else file_id
+        image_index.delete_for_catalog(target_dir, [primary])
+        return bool(on and on[0] == '1')
+    except Exception as exc:
+        print(f'[photo-edit] could not forget the image vector of {file_id}: {exc}')
+        return False
 
 
 def finish(conn, file_id, error=None):

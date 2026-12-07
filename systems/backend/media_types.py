@@ -12,6 +12,14 @@ recognised as one — invisible in every gallery, with nothing logged.
 
 One definition, imported by both, so they cannot drift again.
 
+THE SAME RULE FOR PHOTOGRAPHS (documentation/specs/fix-raw-import-spec.md):
+**no other file may list image or RAW extensions.** Eight separate lists once
+decided where a file was filed, whether it was imported as a photo, how its date
+was read, whether the Photos page listed it and whether it paired with its JPG.
+They disagreed, so a Pentax .pef was imported as "not a photo" and a Fujifilm
+.raf was rendered and then never listed. Every one of those questions now reads
+a set below; test_one_list_of_image_types.py fails on a new private list.
+
 Deliberately dependency-free: this is imported from the backend root (catalog.py)
 and from workflow subprocesses (workflows/lib/utilities.py), which have different
 sys.path setups.
@@ -48,21 +56,46 @@ RAW_EXTENSIONS = {
     '.pef',                        # Pentax
     '.dng',                        # Adobe / generic
     '.raw', '.rwl', '.srw', '.x3f',
+    # Fewer of these in a family archive, and every one a photograph LibRaw
+    # reads (fix-raw-import-spec.md D1).
+    '.3fr', '.fff',                # Hasselblad
+    '.iiq',                        # Phase One
+    '.mos',                        # Leaf
+    '.mrw',                        # Minolta
+    '.erf',                        # Epson
+    '.kdc', '.dcr',                # Kodak
+    '.mef',                        # Mamiya
+    '.gpr',                        # GoPro
 }
 
 
-# Every image the importer probes and renders (workflows/lib/utilities.py
-# is_image_file reads this set). Together with VIDEO_EXTENSIONS: what counts as
-# a photo or video for the parts of the application that want only those -
-# event extraction, for one.
-IMAGE_EXTENSIONS = {
-    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp',
-    '.heic', '.heif', '.cr3', '.cr2', '.nef', '.arw', '.dng', '.raf', '.orf', '.rw2',
+# Pictures Pillow opens directly (HEIC through pillow-heif).
+BITMAP_EXTENSIONS = {
+    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.heic', '.heif',
 }
+
+# A PHOTOGRAPH: filed in Images/, imported as a photo, dated, rendered, listed by
+# the Photos page and paired with its JPG. Every RAW format is one - a RAW image
+# belongs in Photos, never in Others (fix-raw-import-spec.md section 7.4).
+# workflows/lib/utilities.py is_image_file reads this set.
+IMAGE_EXTENSIONS = BITMAP_EXTENSIONS | RAW_EXTENSIONS
+
+# Metadata read with ExifTool rather than Pillow: every RAW format, and HEIC,
+# whose EXIF Pillow reads unreliably. utilities.is_raw_file answers from this,
+# and the RAW+JPG grouping uses it.
+EXIFTOOL_EXTENSIONS = RAW_EXTENSIONS | {'.heic', '.heif'}
+
+# What a browser cannot show, so a rendered copy stands in for the original.
+# The frontend's copy is src/utils/mediaTypes.js; a test keeps the two equal.
+NEEDS_RENDERED_COPY = RAW_EXTENSIONS | {'.heic', '.heif'}
 
 
 def is_media_file(file_path: str) -> bool:
-    """True for a photo or a video - not an 'Others' file."""
+    """
+    True for a photo or a video - not an 'Others' file.
+
+    Every RAW format counts: IMAGE_EXTENSIONS includes RAW_EXTENSIONS.
+    """
     if not file_path:
         return False
     ext = os.path.splitext(file_path)[1].lower()

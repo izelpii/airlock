@@ -4,7 +4,8 @@ Saved searches. documentation/architecture/search-spec.md section 7.
 One thing with two halves (owner, 2026-10-19): its QUERY - the search's query
 string, so it can be run again - and its CHOSEN FILES - photos and videos picked
 from the results, a fixed set kept the way an Event keeps its photos, for
-operations later (make it an album first; not built yet).
+operations later. The first operation is to make it an album (to_album): the
+saved search becomes a regular album and is gone from the list.
 
 Temporary: idle for 30 days (nothing done to it) it is flagged, and at 60 days
 idle it is deleted by the daily sweep - the saved search and its list, never
@@ -169,13 +170,14 @@ def remove_files(conn, sid, file_ids):
 def files_page(conn, sid, limit=60, offset=0):
     rows = conn.execute(
         'SELECT ssf.file_id, ssf.added_at, fc.file_name, fc.file_type, fc.master_datetime, '
-        'fc.removed_at FROM saved_search_files ssf JOIN file_contents fc ON fc.id = ssf.file_id '
+        'fc.removed_at, fc.date_invalid '
+        'FROM saved_search_files ssf JOIN file_contents fc ON fc.id = ssf.file_id '
         'WHERE ssf.saved_search_id = ? ORDER BY fc.master_datetime DESC, fc.id DESC LIMIT ? OFFSET ?',
         (sid, limit, offset)).fetchall()
     total = conn.execute('SELECT COUNT(*) FROM saved_search_files WHERE saved_search_id = ?',
                          (sid,)).fetchone()[0]
     return [dict(file_id=r[0], added_at=r[1], file_name=r[2], file_type=r[3], taken=r[4],
-                 removed_at=r[5]) for r in rows], total
+                 removed_at=r[5], date_invalid=bool(r[6])) for r in rows], total
 
 
 def file_ids(conn, sid, limit=10000):
@@ -183,7 +185,8 @@ def file_ids(conn, sid, limit=10000):
     order, for "Select all" (saved-search-tools-spec.md section 6.3).
     Returns (files, total, truncated)."""
     rows = conn.execute(
-        'SELECT ssf.file_id, fc.master_datetime, fc.file_type FROM saved_search_files ssf '
+        'SELECT ssf.file_id, fc.master_datetime, fc.file_type, fc.date_invalid '
+        'FROM saved_search_files ssf '
         'JOIN file_contents fc ON fc.id = ssf.file_id '
         'WHERE ssf.saved_search_id = ? AND fc.removed_at IS NULL '
         'ORDER BY fc.master_datetime DESC, fc.id DESC LIMIT ?',
@@ -191,7 +194,8 @@ def file_ids(conn, sid, limit=10000):
     total = conn.execute(
         'SELECT COUNT(*) FROM saved_search_files ssf JOIN file_contents fc ON fc.id = ssf.file_id '
         'WHERE ssf.saved_search_id = ? AND fc.removed_at IS NULL', (sid,)).fetchone()[0]
-    return ([dict(file_id=r[0], taken=r[1], file_type=r[2]) for r in rows[:limit]],
+    return ([dict(file_id=r[0], taken=r[1], file_type=r[2], date_invalid=bool(r[3]))
+             for r in rows[:limit]],
             total, len(rows) > limit)
 
 
@@ -200,6 +204,80 @@ def delete(conn, sid):
     conn.execute('DELETE FROM saved_search_files WHERE saved_search_id = ?', (sid,))
     conn.execute('DELETE FROM saved_searches WHERE id = ?', (sid,))
     conn.commit()
+
+
+class NothingToAlbumError(ValueError):
+    """Every file of the saved search has left the catalog: no album to make."""
+
+
+def to_album(conn, sid, name=None, description=None):
+    """
+    Make the saved search a regular album, and remove the saved search.
+
+    The album is 'with tools', like an album made from a template, with ONE
+    section holding the chosen photos and videos - the section takes the
+    album's name, as a section made by hand would. In the order they were
+    taken, one entry per photograph (a RAW+JPG pair as its primary, which is
+    what an album shows), and only files still in the catalog.
+
+    The saved search and its list are deleted in the SAME transaction, so the
+    two cannot both exist or both be gone: either the album was made and the
+    saved search is gone, or nothing changed. Nothing is deployed here; the
+    caller builds the album folder after the commit.
+
+    Raises LookupError for an unknown saved search, NothingToAlbumError when
+    none of its files is left. Returns (album_id, summary).
+    """
+    from album_templates import primary_file_id
+    from models import TAKEN_ORDER_SQL
+
+    if not conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
+    try:
+        row = get(conn, sid)
+        if row is None:
+            raise LookupError('Saved search not found')
+        name = (row['name'] if name is None else str(name)).strip()
+        if not name:
+            raise ValueError('name is required')
+        description = ((row['note'] if description is None else description) or '').strip() or None
+
+        chosen = [r[0] for r in conn.execute(
+            'SELECT ssf.file_id FROM saved_search_files ssf '
+            'JOIN file_contents fc ON fc.id = ssf.file_id '
+            'WHERE ssf.saved_search_id = ? AND fc.removed_at IS NULL '
+            f'ORDER BY {TAKEN_ORDER_SQL}, fc.id', (sid,)).fetchall()]
+        listed = conn.execute('SELECT COUNT(*) FROM saved_search_files WHERE saved_search_id = ?',
+                              (sid,)).fetchone()[0]
+        # A pair's secondary becomes its primary; a pair chosen twice is one entry.
+        file_ids, seen = [], set()
+        for fid in chosen:
+            fid = primary_file_id(conn, fid)
+            if fid not in seen:
+                seen.add(fid)
+                file_ids.append(fid)
+        if not file_ids:
+            raise NothingToAlbumError(
+                'None of its photos or videos is still in the catalog, so there is nothing to put in an album')
+
+        album_id = conn.execute(
+            "INSERT INTO albums (name, description, mode) VALUES (?, ?, 'tools')",
+            (name, description)).lastrowid
+        section_id = conn.execute(
+            'INSERT INTO album_sections (album_id, name, position) VALUES (?, ?, 1)',
+            (album_id, name)).lastrowid
+        conn.executemany(
+            'INSERT OR IGNORE INTO section_photos (section_id, file_id, position) VALUES (?, ?, ?)',
+            [(section_id, fid, i) for i, fid in enumerate(file_ids, start=1)])
+
+        conn.execute('DELETE FROM saved_search_files WHERE saved_search_id = ?', (sid,))
+        conn.execute('DELETE FROM saved_searches WHERE id = ?', (sid,))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+    return album_id, {'photos': len(file_ids), 'left_catalog': listed - len(chosen)}
 
 
 def sweep(conn, now=None):

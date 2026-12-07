@@ -16,7 +16,6 @@ import {
   CFormLabel,
   CSpinner,
   CAlert,
-  CBadge,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilPlus, cilPencil, cilTrash, cilX, cilSave } from '@coreui/icons';
@@ -24,13 +23,18 @@ import CreatableSelect from 'react-select/creatable';
 import api, { tagAPI, peopleCategoryAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
 import { API_HOST, PEOPLE_PHOTOS_BASE_URL } from '../config';
+import { CardHead, cardChromeStyle } from '../components/CardChrome';
 
 // The person card's face side: as wide as a pet card (Pets.js, 230) so the two
 // pages line up, and tall enough for the name row plus a SQUARE photo - the
 // profile photos are square face crops, and a shorter card cut their bottom off.
 const PERSON_CARD_WIDTH = 230;
-const PERSON_NAME_ROW_PX = 38;
-const PERSON_CARD_HEIGHT = PERSON_CARD_WIDTH + PERSON_NAME_ROW_PX;
+// The head above the photo: the PERSON pill and the name (CardChrome's shared
+// look). Fixed, with the 4px colour strip on top, so the photo is exactly
+// square.
+const PERSON_NAME_ROW_PX = 64;
+const PERSON_ACCENT_PX = 4;
+const PERSON_CARD_HEIGHT = PERSON_CARD_WIDTH + PERSON_NAME_ROW_PX + PERSON_ACCENT_PX;
 
 // ── Birthday helpers ──────────────────────────────────────────────────────────
 
@@ -364,67 +368,43 @@ const People = () => {
                                 <div style={{
                                   height: '100%',
                                   background: '#fff',
-                                  border: '1px solid #e0e0e0',
-                                  borderRadius: '0 0 10px 10px',     // square at the top, round at the bottom
-                                  overflow: 'hidden',
-                                  boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
+                                  ...cardChromeStyle('person'),
+                                  borderTopWidth: PERSON_ACCENT_PX,
                                   display: 'flex',
                                   flexDirection: 'column',
                                   transition: 'all 0.15s ease',
                                 }}>
-                                  {/* Top: Name + Edit button */}
-                                  <div
-                                    className="d-flex justify-content-between align-items-center"
-                                    style={{
-                                      // A fixed height, so the photo below it
-                                      // is exactly square (PERSON_CARD_HEIGHT).
-                                      height: PERSON_NAME_ROW_PX,
-                                      boxSizing: 'border-box',
-                                      padding: '0 0.65rem',
-                                      borderBottom: '1px solid #f0f0f0',
-                                      flexShrink: 0,
-                                    }}
-                                  >
-                                    <div
-                                      style={{
-                                        fontWeight: 600,
-                                        fontSize: '0.82rem',
-                                        color: '#212121',
-                                        whiteSpace: 'nowrap',
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        flex: 1,
-                                        minWidth: 0,
-                                      }}
-                                    >
-                                      {person.name}
-                                    </div>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                                      {person.face_count > 0 && (
-                                        <CBadge
-                                          color="secondary"
-                                          style={{ fontSize: '0.72rem' }}
-                                        >
-                                          {person.face_count}
-                                        </CBadge>
+                                  {/* Top: the pill, the name, the face count and Edit */}
+                                  <div style={{ height: PERSON_NAME_ROW_PX, boxSizing: 'border-box',
+                                                flexShrink: 0, overflow: 'hidden' }}>
+                                    <CardHead
+                                      compact
+                                      kind="person"
+                                      title={person.name}
+                                      actions={(
+                                        <>
+                                          {person.face_count > 0 && (
+                                            <span className="me-1" title="Faces"
+                                                  style={{ fontSize: '0.72rem', color: '#868e96' }}>
+                                              {person.face_count}
+                                            </span>
+                                          )}
+                                          {/* AI tags, counted apart (ai-face-tags-spec.md 9.3) */}
+                                          {person.ai_photo_count > 0 && (
+                                            <span className="me-1" title="Photos found by AI tags, not tagged by a person"
+                                                  data-testid="ai-count"
+                                                  style={{ fontSize: '0.72rem', color: '#6f42c1' }}>
+                                              +{person.ai_photo_count.toLocaleString()} AI
+                                            </span>
+                                          )}
+                                          <CButton color="info" variant="ghost" size="sm"
+                                                   title="Edit person"
+                                                   onClick={() => openEditModal(person)}>
+                                            <CIcon icon={cilPencil} />
+                                          </CButton>
+                                        </>
                                       )}
-                                      <button
-                                        onClick={() => openEditModal(person)}
-                                        style={{
-                                          background: 'none',
-                                          border: '1px solid #e0e0e0',
-                                          borderRadius: 4,
-                                          padding: '2px 6px',
-                                          cursor: 'pointer',
-                                          flexShrink: 0,
-                                          color: '#666',
-                                          lineHeight: 1,
-                                        }}
-                                        title="Edit person"
-                                      >
-                                        <CIcon icon={cilPencil} style={{ width: 13, height: 13 }} />
-                                      </button>
-                                    </div>
+                                    />
                                   </div>
 
                                   {/* Middle: Profile photo */}
@@ -506,15 +486,13 @@ const People = () => {
                                 WebkitBackfaceVisibility: 'hidden',
                                 transform: 'rotateY(180deg)',
                               }}>
-                                <CCard className="h-100 shadow-sm border-primary"
-                                       style={{ borderTopLeftRadius: 0, borderTopRightRadius: 0 }}>
-                                  <CCardHeader className="bg-primary text-white d-flex justify-content-between align-items-center py-2"
-                                               style={{ borderTopLeftRadius: 0, borderTopRightRadius: 0 }}>
-                                    <strong style={{ fontSize: '0.9rem' }}>Edit Person</strong>
+                                <CCard className="h-100" style={cardChromeStyle('person')}>
+                                  <CCardHeader className="bg-white d-flex justify-content-between align-items-center py-2">
+                                    <strong style={{ fontSize: '0.95rem', color: '#212529' }}>Edit Person</strong>
                                     <CButton
                                       color="link"
                                       size="sm"
-                                      className="p-0 text-white"
+                                      className="p-0 text-secondary"
                                       onClick={() => {
                                         setFlippedPersonId(null);
                                         setSelectedPerson(null);

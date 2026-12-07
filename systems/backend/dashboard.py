@@ -176,6 +176,18 @@ def build_stats(conn, metric='cosine'):
          'of': photos['count']},
         {'key': 'named', 'label': 'Faces named', 'done': faces_named, 'of': faces_total},
     ]
+    # AI tags, a figure of their own beside "Faces named", which stays human
+    # (ai-face-tags-spec.md 9.4). Only while the catalog shows them.
+    try:
+        import face_ai_tags
+        if face_ai_tags.mode_of(conn) == 'on' and _has(conn, 'face_ai_tags'):
+            stats['coverage'].append({
+                'key': 'ai_tagged', 'label': 'Faces AI-tagged',
+                'done': _one(conn, 'SELECT COUNT(*) FROM face_ai_tags t JOIN file_contents fc '
+                                   'ON fc.id = t.file_id WHERE fc.removed_at IS NULL'),
+                'of': faces_total})
+    except Exception:
+        pass
 
     # Who appears most - one grouped pass (face_detections has no person_id
     # index; see v5.6.20).

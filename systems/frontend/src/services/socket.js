@@ -46,7 +46,10 @@ class SocketService {
       // this list and giving it an on<Event> subscriber below.
       ['workflow_progress', 'queue_updated',
        'transfer_progress', 'transfer_file', 'transfer_done',
-       'transfer_files_ready', 'date_batch_progress', 'alerts_updated'].forEach((event) => {
+       'transfer_files_ready', 'date_batch_progress', 'alerts_updated',
+       'upload_progress', 'upload_file', 'upload_done',
+       'catalog_transfer_progress', 'catalog_transfer_done',
+       'catalog_compare_progress'].forEach((event) => {
         this.socket.on(event, (data) => {
           const callbacks = this.listeners.get(event) || [];
           callbacks.forEach((callback) => callback(data));
@@ -95,6 +98,36 @@ class SocketService {
 
   onTransferFilesReady(callback) {
     return this._subscribe('transfer_files_ready', callback);
+  }
+
+  // Uploads from the browser (upload-spec.md section 11). Every payload carries
+  // catalog_id and upload_id: events go to every client, and upload ids, like
+  // transfer ids, restart in each catalog.
+  onUploadProgress(callback) {
+    return this._subscribe('upload_progress', callback);
+  }
+
+  onUploadFile(callback) {
+    return this._subscribe('upload_file', callback);
+  }
+
+  onUploadDone(callback) {
+    return this._subscribe('upload_done', callback);
+  }
+
+  // Catalog transfers and Compare (catalog-transfer-spec.md section 11.1).
+  // Counts only, never file names: these go to every client, so a subscriber
+  // matches transfer_id (ids are installation-wide, not per catalog).
+  onCatalogTransferProgress(callback) {
+    return this._subscribe('catalog_transfer_progress', callback);
+  }
+
+  onCatalogTransferDone(callback) {
+    return this._subscribe('catalog_transfer_done', callback);
+  }
+
+  onCatalogCompareProgress(callback) {
+    return this._subscribe('catalog_compare_progress', callback);
   }
 
   // Storage alerts changed: {active, critical, unacknowledged}.

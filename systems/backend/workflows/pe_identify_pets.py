@@ -451,7 +451,7 @@ def execute(source_dir, target_dir, files, progress_callback,
 
         if execution_id and stop_requested(catalog_db_path, execution_id):
             record_stopped(catalog_db_path, execution_id)
-            return {'stopped': True, 'message': stop_message()}
+            return {'stopped': True, 'message': stop_message(made, candidates)}
 
         print('Phase 2: embeddings')
         ok, why = embedder_available()
@@ -466,7 +466,7 @@ def execute(source_dir, target_dir, files, progress_callback,
 
         if execution_id and stop_requested(catalog_db_path, execution_id):
             record_stopped(catalog_db_path, execution_id)
-            return {'stopped': True, 'message': stop_message()}
+            return {'stopped': True, 'message': stop_message(embedded, pending)}
 
         print('Phase 3: scoring')
         scored, assigned = phase_score(conn, execution_id, progress_callback)

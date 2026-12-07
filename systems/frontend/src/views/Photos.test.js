@@ -49,6 +49,7 @@ jest.mock('../services/api', () => {
   return {
     __esModule: true,
     default: { get: ok([]), post: ok({}), put: ok({}), delete: ok({}) },
+    albumAPI: new Proxy({}, { get: () => ok([]) }),
     photoAPI: {
       // The gallery no longer fetches the catalog; it fetches a calendar and
       // then one day. These mocks derive both from the same fixtures, so a day
@@ -247,4 +248,48 @@ test('leaving Photos before it has loaded does not pull you back to it', async (
   }
   expect(location.pathname).toBe('/identify-pets');
   root.unmount();
+});
+
+// Reverse image search (reverseImageSearch-spec.md section 9.4): "Find similar"
+// only when the catalog has the feature on, and it opens the search by photo.
+test('"Find similar" shows only when image search is on, and searches by this photo', async () => {
+  // eslint-disable-next-line global-require
+  const { TestCatalogContext } = require('../context/CatalogContext');
+  const settle = async () => {
+    for (let i = 0; i < 10; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+  };
+  const mountWith = async (catalog) => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <TestCatalogContext.Provider value={{ activeCatalog: catalog }}>
+          <MemoryRouter initialEntries={['/photos/7/21']}>
+            <Routes>
+              <Route path="/photos/:catalogId/:fileId" element={<><Photos /><Probe /></>} />
+              <Route path="/search/image" element={<Probe />} />
+            </Routes>
+          </MemoryRouter>
+        </TestCatalogContext.Provider>,
+      );
+    });
+    await settle();
+    return { container, root };
+  };
+
+  const off = await mountWith({ id: 7, name: 'Off' });
+  expect(off.container.querySelector('[data-testid="find-similar"]')).toBeNull();
+  off.root.unmount();
+
+  const on = await mountWith({ id: 7, name: 'On', image_search_enabled: true });
+  const button = on.container.querySelector('[data-testid="find-similar"]');
+  expect(button).not.toBeNull();
+  await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+  expect(location.pathname).toBe('/search/image');
+  expect(location.search).toBe('?file=21');
+  on.root.unmount();
 });

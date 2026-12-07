@@ -270,3 +270,58 @@ def test_an_unknown_catalog_is_a_404(catalog, client):
     # test_location_photos.py has the same note.
     res = client.get('/api/catalogs/999/locations/map')
     assert res.status_code == 404
+
+
+# ─── The events behind a marker ──────────────────────────────────────────────
+
+def _events(client, group, body, **params):
+    res = client.get('/api/catalogs/1/locations/map/events', query_string={
+        'lat': group['cell'][0], 'lng': group['cell'][1],
+        'round_to': body['round_to'], **params})
+    assert res.status_code == 200, res.get_data(as_text=True)
+    return res.get_json()
+
+
+def test_a_merged_marker_lists_every_event_of_every_place(catalog, client):
+    """Two places 50 m apart stay one marker even at the closest zoom, and the
+    marker has no popup - this list is the only way to reach their events."""
+    a = _location(catalog, 'Abuela', 40.7000, -74.0000)
+    b = _location(catalog, 'Tia, corner', 40.7003, -74.0003)
+    _location(catalog, 'Far', 10.0, 20.0)
+    _photo_at(catalog, 1, a, '2019-04-21 10:00:00', event_id=10)
+    _photo_at(catalog, 2, b, '2020-05-01 10:00:00', event_id=11)
+    _photo_at(catalog, 3, b, '2020-05-01 11:00:00', event_id=11)
+    _photo_at(catalog, 4, a, '2021-01-01 10:00:00', event_id=12)
+    _photo_at(catalog, 5, b, '2021-01-01 10:05:00', event_id=12)   # one event, both places
+    body = _map(client, zoom=18)
+    group = next(g for g in body['groups'] if g['locations'] == 2)
+    got = _events(client, group, body)
+    assert got['total'] == 3
+    assert [e['id'] for e in got['events']] == [12, 11, 10]          # newest first
+    assert got['events'][0]['places'] == ['Abuela', 'Tia, corner']
+    assert got['events'][1]['files_here'] == 2
+    assert {loc['name'] for loc in got['locations']} == {'Abuela', 'Tia, corner'}
+
+
+def test_the_marker_events_page_and_follow_the_year_filter(catalog, client):
+    loc = _location(catalog, 'Abuela', 40.7, -74.0)
+    for i in range(1, 6):
+        _photo_at(catalog, i, loc, f'201{i}-01-01 10:00:00', event_id=i)
+    body = _map(client, zoom=4)
+    group = body['groups'][0]
+    first = _events(client, group, body, limit=2)
+    second = _events(client, group, body, limit=2, offset=2)
+    assert first['total'] == 5
+    assert [e['id'] for e in first['events']] == [5, 4]
+    assert [e['id'] for e in second['events']] == [3, 2]
+    narrowed = _events(client, group, _map(client, zoom=4, **{'from': 2012, 'to': 2013}),
+                       **{'from': 2012, 'to': 2013})
+    assert [e['id'] for e in narrowed['events']] == [3, 2]
+
+
+def test_the_marker_events_need_a_cell(catalog, client):
+    url = '/api/catalogs/1/locations/map/events'
+    assert client.get(url).status_code == 400
+    assert client.get(url, query_string={'lat': 1, 'lng': 2, 'round_to': 9}).status_code == 400
+    assert client.get('/api/catalogs/2/locations/map/events',
+                      query_string={'lat': 1, 'lng': 2, 'round_to': 1}).status_code == 404

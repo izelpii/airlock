@@ -397,6 +397,20 @@ def write_chunk(conn, winners, now: str) -> int:
     return inserted
 
 
+# Deduplication walks the faces in ranges of query_face_detection_id, one short
+# transaction each. It was one DELETE over the whole table: on Family (486,000
+# faces) that held the catalog's write lock for many minutes, and a wormhole
+# receive froze behind it. A face's duplicates all share its id, so a range
+# never splits a group. The range halves after a transaction slower than
+# DEDUP_TXN_TARGET seconds and doubles after a quick one, and the lock is let
+# go for DEDUP_PAUSE between ranges so other writers get their turn.
+DEDUP_RANGE = 2000
+DEDUP_RANGE_MIN = 100
+DEDUP_RANGE_MAX = 50000
+DEDUP_TXN_TARGET = 1.0
+DEDUP_PAUSE = 0.05
+
+
 def deduplicate_scores_by_person(catalog_db_path: str) -> int:
     """
     For every (query_face_detection_id, person_id) pair in face_similarity_scores,
@@ -404,27 +418,47 @@ def deduplicate_scores_by_person(catalog_db_path: str) -> int:
 
     Returns the number of rows deleted.
     """
-    conn = sqlite3.connect(catalog_db_path)
-    cursor = conn.cursor()
-    cursor.execute('''
-        DELETE FROM face_similarity_scores
-        WHERE id IN (
-            SELECT id
-            FROM (
-                SELECT id,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY query_face_detection_id, person_id
-                           ORDER BY distance ASC, id ASC
-                       ) AS rn
-                FROM face_similarity_scores
-            ) ranked
-            WHERE rn > 1
-        )
-    ''')
-    deleted = cursor.rowcount
-    conn.commit()
-    conn.close()
-    return deleted
+    conn = sqlite3.connect(catalog_db_path, timeout=60)
+    try:
+        lo, hi = conn.execute('SELECT MIN(query_face_detection_id), '
+                              'MAX(query_face_detection_id) '
+                              'FROM face_similarity_scores').fetchone()
+        if lo is None:
+            return 0
+        deleted, start, step = 0, lo, DEDUP_RANGE
+        while start <= hi:
+            stop = start + step                     # [start, stop)
+            began = time.monotonic()
+            conn.execute('BEGIN IMMEDIATE')
+            cur = conn.execute('''
+                DELETE FROM face_similarity_scores
+                WHERE id IN (
+                    SELECT id
+                    FROM (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY query_face_detection_id, person_id
+                                   ORDER BY distance ASC, id ASC
+                               ) AS rn
+                        FROM face_similarity_scores
+                        WHERE query_face_detection_id >= ? AND query_face_detection_id < ?
+                    ) ranked
+                    WHERE rn > 1
+                )
+            ''', (start, stop))
+            deleted += max(cur.rowcount, 0)
+            conn.commit()
+            took = time.monotonic() - began
+            start = stop
+            if took > DEDUP_TXN_TARGET:
+                step = max(DEDUP_RANGE_MIN, step // 2)
+            elif took < DEDUP_TXN_TARGET / 4:
+                step = min(DEDUP_RANGE_MAX, step * 2)
+            if start <= hi:
+                time.sleep(DEDUP_PAUSE)
+        return deleted
+    finally:
+        conn.close()
 
 
 # ─── Embedding helpers ────────────────────────────────────────────────────────

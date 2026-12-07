@@ -97,3 +97,47 @@ def test_no_lock_is_taken_when_nothing_changes(tmp_path):
     finally:
         holder.execute('ROLLBACK')
         holder.close()
+
+
+def _old_resolution(scores):
+    """The previous algorithm, reading every row: the reference."""
+    from collections import defaultdict
+    by_file = defaultdict(list)
+    for sid, face, file_id, person, dist in sorted(scores, key=lambda r: (r[2], r[4])):
+        by_file[file_id].append((sid, face, person, dist))
+    won = set()
+    for rows in by_file.values():
+        faces, people = set(), set()
+        for sid, face, person, dist in sorted(rows, key=lambda r: r[3]):
+            if 1.0 - dist < wf.ASSIGNMENT_MIN_P:
+                break
+            if face in faces or person in people:
+                continue
+            faces.add(face)
+            people.add(person)
+            won.add(sid)
+    return won
+
+
+def test_reading_only_rows_that_can_win_decides_the_same(tmp_path):
+    # Only rows at or above ASSIGNMENT_MIN_P are read now, a photo at a time.
+    # On random photos - rows exactly at the threshold among them, and stale
+    # marks on rows that can no longer win - the marks are what reading every
+    # row gave.
+    import random
+    rnd = random.Random(11)
+    scores, sid, face = [], 0, 0
+    for file_id in range(1, 120):
+        for _ in range(rnd.randint(1, 4)):
+            face += 1
+            for person in rnd.sample(range(1, 8), rnd.randint(1, 5)):
+                sid += 1
+                dist = rnd.choice([0.5, round(rnd.random(), 2)])
+                scores.append((sid, face, file_id, person, dist))
+    stale = {s[0] for s in scores if 1.0 - s[4] < wf.ASSIGNMENT_MIN_P}
+    stale = set(rnd.sample(sorted(stale), 20))
+    path = _catalog(tmp_path, scores, marked=stale)
+    expected = _old_resolution(scores)
+    assert any(1.0 - s[4] == wf.ASSIGNMENT_MIN_P for s in scores if s[0] in expected)
+    assert wf.resolve_per_photo_assignment(path) == len(expected)
+    assert _marked(path) == expected

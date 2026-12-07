@@ -8,6 +8,7 @@ import importlib.util
 import subprocess
 import time
 import signal
+import math
 import sqlite3
 import hashlib
 import logging as _logging
@@ -18,6 +19,7 @@ from catalog import Catalog
 import models
 from models import Database, WorkflowModel, ExecutionModel, CatalogDatabase, PeopleModel, PeopleCategoryModel, FaceDetectionModel, EventModel, TagModel, LocationModel, UserSettingsModel  # noqa: F401
 import auth
+import media_types
 from media_types import (is_video_file, original_kind as _original_kind,
                          VIDEO_EXTENSIONS)
 import content_report
@@ -33,6 +35,8 @@ from utilities import IMAGE_RUNGS, MANDATORY_RUNGS  # noqa: E402
 from geocode import nearby as geocode_nearby, GeocodeUnavailable  # noqa: E402
 import workflow_defaults
 import face_best_match
+import face_ai_tags
+import face_similar_people
 import workflow_queue_schema
 import workflow_scheduler
 import workflow_triggers
@@ -41,6 +45,15 @@ import album_templates
 import card_decorators
 import catalog_layout
 import wormhole_transfer
+import upload_batches
+import upload_store
+import catalog_cleanup
+import moved_assets
+import catalog_transfers
+import catalog_transfer_runner
+import catalog_compare
+import image_index
+import image_search
 import airlock_license
 import slugs
 
@@ -1802,6 +1815,46 @@ def _queue_transfers_import(catalog, transfer_id):
         print(f'[transfers] could not queue the import for transfer {transfer_id}: {exc}')
 
 
+def _queue_upload_import(catalog, upload_id):
+    """
+    An upload was published into transfers/: queue this catalog's transfers
+    import, and start it now rather than on the scheduler's next poll
+    (upload-spec.md section 8.2). The upload is NOT found again through the
+    trigger detail - coalescing overwrites it - but by its folder (section 9).
+    """
+    try:
+        catalog = Catalog.get_by_id(catalog.id) or catalog
+        workflow = _ensure_transfers_import_workflow(catalog)
+        if not workflow:
+            return
+        catalog_db = CatalogDatabase(catalog.target_directory)
+        queue_id, created = workflow_scheduler.enqueue(
+            catalog_db.db_path, workflow, trigger_source='upload_completed',
+            trigger_detail={'upload_id': upload_id})
+        print(f'[uploads] upload {upload_id} published -> "{workflow["name"]}" '
+              f'{"queued" if created else "already queued"} (queue {queue_id})')
+        _emit_queue(catalog)
+        if _scheduler:
+            _scheduler.kick()
+    except Exception as exc:
+        print(f'[uploads] could not queue the import for upload {upload_id}: {exc}')
+
+
+def _refresh_uploads(catalog):
+    """What the import did with each queued upload (upload-spec.md section 9)."""
+    try:
+        db_path = os.path.join(catalog.target_directory, 'workflow_results.db')
+        for b in upload_batches.refresh_after_import(
+                db_path, upload_store.transfers_root(catalog.target_directory)):
+            socketio.emit('upload_done', {
+                'catalog_id': catalog.id, 'upload_id': b['id'], 'status': b['status'],
+                'imported_files': b['imported_files'],
+                'duplicate_files': b['duplicate_files'],
+                'import_failed_files': b['import_failed_files']})
+    except Exception as exc:
+        print(f'[uploads] could not refresh uploads in catalog {catalog.id}: {exc}')
+
+
 @app.route('/api/storage-routes/<int:route_id>', methods=['PUT'])
 @auth.admin_required
 def update_storage_route(route_id):
@@ -2033,6 +2086,8 @@ def get_catalogs():
         # ever has dozens of catalogs; with a handful it is below the noise.
         d = cat.to_dict()
         d['pets_enabled'] = pets_enabled_for(cat.target_directory)
+        d['image_search_enabled'] = image_search_enabled_for(cat.target_directory)
+        d['ai_tags_mode'] = face_ai_tags.mode_for(cat.target_directory)
         return d
 
     if not auth.enabled_for(app):
@@ -2252,6 +2307,15 @@ def create_catalog():
             print(f"[catalog {catalog_id}] pets "
                   f"{'on' if _pets_on else 'off'}"
                   + (f", added {', '.join(_pet_created)}" if _pet_created else ''))
+
+            # Reverse image search: the same three rules as pets.
+            _images_on = image_search_default_for_new_catalog(
+                data, _reattaching, catalog.target_directory)
+            _img_created, _ = apply_image_search_enabled(
+                catalog.target_directory, catalog_db, _images_on, catalog=catalog)
+            print(f"[catalog {catalog_id}] image search "
+                  f"{'on' if _images_on else 'off'}"
+                  + (f", added {', '.join(_img_created)}" if _img_created else ''))
         except Exception as _exc:
             _logging.getLogger(__name__).warning(
                 'default workflows not seeded for catalog %s: %s', catalog_id, _exc)
@@ -2307,6 +2371,8 @@ def get_catalog(catalog_id):
         # it lives in the catalog's own database - so it has to be added here
         # rather than coming along in to_dict().
         catalog_dict['pets_enabled'] = pets_enabled_for(catalog.target_directory)
+        catalog_dict['image_search_enabled'] = image_search_enabled_for(catalog.target_directory)
+        catalog_dict['ai_tags_mode'] = face_ai_tags.mode_for(catalog.target_directory)
         _with_owner([catalog_dict])
 
         # Check if target_directory is set
@@ -2590,6 +2656,24 @@ def update_catalog(catalog_id):
             _logging.getLogger(__name__).warning(
                 'catalog %s: pets_enabled set, but its workflows did not '
                 'change: %s', catalog_id, _exc)
+
+    if 'image_search_enabled' in data and catalog.target_directory:
+        try:
+            apply_image_search_enabled(catalog.target_directory,
+                                       CatalogDatabase(catalog.target_directory),
+                                       bool(data['image_search_enabled']), catalog=catalog)
+        except Exception as _exc:
+            _logging.getLogger(__name__).warning(
+                'catalog %s: image_search_enabled set, but its workflow did not '
+                'change: %s', catalog_id, _exc)
+
+    # AI face tags (ai-face-tags-spec.md 4.4). Validated before anything is
+    # saved, like image_rungs; owner only, as every PUT on a catalog is.
+    if 'ai_tags_mode' in data:
+        if data['ai_tags_mode'] not in face_ai_tags.MODES:
+            return jsonify({'error': 'ai_tags_mode must be off, shadow or on'}), 400
+        if catalog.target_directory:
+            apply_ai_tags_mode(catalog, data['ai_tags_mode'])
 
     catalog.save()
     _write_catalogs_index()
@@ -4340,6 +4424,20 @@ def get_people(catalog_id):
         ''')}
         for person in people:
             person['face_count'] = counts.get(person['id'], 0)
+        # AI tags, counted apart and only while shown (ai-face-tags-spec.md
+        # 6.1). face_count above stays human.
+        ai_faces, ai_photos = {}, {}
+        if face_ai_tags.visible(catalog.target_directory):
+            for row in cursor.execute('''
+                SELECT t.person_id, COUNT(*) AS faces, COUNT(DISTINCT t.file_id) AS photos
+                  FROM face_ai_tags t JOIN file_contents fc ON fc.id = t.file_id
+                 WHERE fc.removed_at IS NULL
+                 GROUP BY t.person_id'''):
+                ai_faces[row['person_id']] = row['faces']
+                ai_photos[row['person_id']] = row['photos']
+        for person in people:
+            person['ai_face_count'] = ai_faces.get(person['id'], 0)
+            person['ai_photo_count'] = ai_photos.get(person['id'], 0)
         conn.close()
 
     # A pet's card picture.
@@ -4744,6 +4842,68 @@ def pets_enabled_for(target_directory):
     return models.get_catalog_property(
         os.path.join(target_directory, 'workflow_results.db'),
         'pets_enabled') == '1'
+
+
+# ── Reverse image search: the switch ─────────────────────────────────────────
+# documentation/specs/reverseImageSearch-spec.md section 10. The pets pattern.
+
+def apply_image_search_enabled(target_directory, catalog_db, enabled, catalog=None):
+    """
+    Turn reverse image search on or off for one catalog. Returns (created, removed).
+
+    THE ONLY WRITER of image_search_enabled. On: writes '1', creates "Index
+    Photos for Image Search" and queues its first run now, through the
+    scheduler, rather than waiting for the next import. Off: writes '0' and
+    removes the workflow row - embeddings.db is KEPT, because switching off is
+    not a request to delete; the catalog form has a separate Delete the index.
+    """
+    db_path = os.path.join(target_directory, 'workflow_results.db')
+    was_on = models.get_catalog_property(db_path, 'image_search_enabled') == '1'
+    models.set_catalog_property(db_path, 'image_search_enabled', '1' if enabled else '0')
+    if not enabled:
+        image_search.forget(target_directory)
+        return [], workflow_defaults.remove_image_search_workflows(catalog_db)
+    created = workflow_defaults.create_image_search_workflows(catalog_db)
+    if (created or not was_on) and catalog is not None:
+        _queue_image_index(catalog, catalog_db, 'image_search_enabled')
+    return created, []
+
+
+def _queue_image_index(catalog, catalog_db, trigger):
+    """Queue "Index Photos for Image Search" now. Never raises."""
+    try:
+        wf = next((w for w in WorkflowModel(catalog_db).get_all()
+                   if os.path.basename(w.get('python_script') or '') == 'ai_index_images.py'),
+                  None)
+        if not wf:
+            return
+        queue_id, made = workflow_scheduler.enqueue(catalog_db.db_path, wf,
+                                                    trigger_source=trigger)
+        print(f'[image-search] "{wf["name"]}" {"queued" if made else "already queued"} '
+              f'(queue {queue_id})')
+        _emit_queue(catalog)
+        if _scheduler:
+            _scheduler.kick()
+    except Exception as exc:
+        print(f'[image-search] could not queue the index workflow: {exc}')
+
+
+def image_search_default_for_new_catalog(data, reattaching, target_directory):
+    """Explicit value wins; a re-attached catalog keeps its own; otherwise ON (D3)."""
+    if 'image_search_enabled' in data:
+        return bool(data['image_search_enabled'])
+    if reattaching:
+        return image_search_enabled_for(target_directory)
+    return True
+
+
+def image_search_enabled_for(target_directory):
+    """Absent means OFF, so no catalog already on disk starts indexing by surprise."""
+    if not target_directory:
+        return False
+    return models.get_catalog_property(
+        os.path.join(target_directory, 'workflow_results.db'),
+        'image_search_enabled') == '1'
 
 
 @app.route('/api/catalogs/<int:catalog_id>/pets/<int:person_id>/detections',
@@ -5618,21 +5778,35 @@ def get_person_detected_photos(catalog_id, person_id):
     if year is not None:
         year_sql = 'AND fc.master_datetime >= ? AND fc.master_datetime < ?'
         params += [f'{year:04d}', f'{year:04d}~']
+    # ?include_ai=1 adds the photos where the person has only an AI tag, each
+    # marked; without it the answer is human tags only, as it always was
+    # (ai-face-tags-spec.md 6.1). Ignored while AI tags are not shown.
+    include_ai = (request.args.get('include_ai') == '1'
+                  and face_ai_tags.visible(catalog.target_directory))
 
     conn = CatalogDatabase(catalog.target_directory).get_connection()
     try:
+        human = 'SELECT file_id FROM face_detections WHERE person_id = ?'
+        tagged = (f'{human} UNION SELECT file_id FROM face_ai_tags WHERE person_id = ?'
+                  if include_ai else human)
         files = f'''
             SELECT fc.id AS file_id, fc.file_path, fc.file_name, fc.file_type,
                    fc.master_datetime
               FROM file_contents fc
              WHERE fc.removed_at IS NULL {year_sql}
-               AND fc.id IN (SELECT file_id FROM face_detections WHERE person_id = ?)'''
+               AND fc.id IN ({tagged})'''
         # person_id goes last: the IN subquery comes after the year range.
-        args = params[1:] + [person_id]
+        args = params[1:] + [person_id] * (2 if include_ai else 1)
         total = conn.execute(f'SELECT COUNT(*) FROM ({files})', args).fetchone()[0]
         rows = conn.execute(
             f'{files} ORDER BY fc.master_datetime ASC, fc.id ASC LIMIT ? OFFSET ?',
             args + [limit, offset]).fetchall()
+        human_ids = set()
+        if include_ai and rows:
+            ids = [r['file_id'] for r in rows]
+            human_ids = {r[0] for r in conn.execute(
+                f'SELECT DISTINCT file_id FROM face_detections WHERE person_id = ? '
+                f'AND file_id IN ({",".join("?" * len(ids))})', [person_id] + ids)}
         photos = []
         for row in rows:
             alt = conn.execute('''
@@ -5655,10 +5829,12 @@ def get_person_detected_photos(catalog_id, person_id):
                 'display_name': alt['alternative_file_name'] if alt else row['file_name'],
                 'characteristic': alt['characteristic'] if alt else None,
                 'master_datetime': row['master_datetime'],
+                'tag': ('human' if not include_ai or row['file_id'] in human_ids else 'ai'),
             })
     finally:
         conn.close()
-    return jsonify({'photos': photos, 'total': total, 'limit': limit, 'offset': offset})
+    return jsonify({'photos': photos, 'total': total, 'limit': limit, 'offset': offset,
+                    'include_ai': include_ai})
 
 
 @app.route('/api/catalogs/<int:catalog_id>/people/<int:person_id>/detected-photos/<int:year>', methods=['GET'])
@@ -6356,11 +6532,12 @@ def _photo_date_range(year, month=None, day=None):
 # And the same for which file types count as a photograph. The calendar says
 # how many a day holds and the listing returns them; disagreeing here means a
 # day whose count never matches what opens.
-_PHOTO_TYPES = ('.jpg', '.jpeg', '.png', '.heic', '.heif', '.cr3', '.cr2',
-                '.nef', '.arw', '.dng', '.tiff', '.tif', '.webp', '.gif',
-                '.bmp')
-_PHOTO_TYPE_FILTER = ("LOWER(fc.file_type) IN ("
-                      + ','.join(f"'{t}'" for t in _PHOTO_TYPES) + ")")
+#
+# From media_types, never typed here: a private list here once left every
+# Fujifilm, Olympus and Panasonic RAW out of Photos (fix-raw-import-spec.md).
+_PHOTO_TYPES = tuple(sorted(media_types.IMAGE_EXTENSIONS))
+_PHOTO_TYPES_SQL = '(' + ','.join(f"'{t}'" for t in _PHOTO_TYPES) + ')'
+_PHOTO_TYPE_FILTER = 'LOWER(fc.file_type) IN ' + _PHOTO_TYPES_SQL
 
 
 def _photo_page(cursor, cols, where, params, limit, offset, around):
@@ -6437,6 +6614,10 @@ def get_catalog_photo_calendar(catalog_id):
         /photos             301,195 rows   190.4 MB   ~21 s to build
         /photos/calendar      6,134 rows    154.6 KB    1.3 s
 
+    Cached per catalog until a file is added, removed, re-dated or regrouped
+    (see _PHOTO_CALENDAR_CACHE): the query is 0.65 s on 383,000 files, and
+    the page asks for it on every visit.
+
     Three orders of magnitude, for the half the page needs before it can show
     anything. The day itself is then tens to a few thousand rows.
 
@@ -6450,6 +6631,13 @@ def get_catalog_photo_calendar(catalog_id):
 
     conn = catalog_db.get_connection()
     try:
+        # Read the generation BEFORE the days: a write landing in between
+        # leaves newer days cached under the older number, which the next
+        # request then rebuilds - never older days under a newer one.
+        generation = _photo_calendar_generation(conn, catalog_db.db_path)
+        cached = _PHOTO_CALENDAR_CACHE.get(catalog_db.db_path)
+        if generation is not None and cached and cached[0] == generation:
+            return app.response_class(cached[1], mimetype='application/json')
         rows = conn.execute(f"""
             SELECT CAST(substr({_PHOTO_DAY_SQL}, 1, 4) AS INTEGER) AS y,
                    CAST(substr({_PHOTO_DAY_SQL}, 6, 2) AS INTEGER) AS m,
@@ -6469,8 +6657,36 @@ def get_catalog_photo_calendar(catalog_id):
         """).fetchall()
     finally:
         conn.close()
-    return jsonify({'days': [[r['y'], r['m'], r['d'], r['n']] for r in rows
-                             if r['y'] is not None]})
+    body = _json.dumps({'days': [[r['y'], r['m'], r['d'], r['n']] for r in rows
+                                 if r['y'] is not None]},
+                       separators=(',', ':'))
+    if generation is not None:
+        _PHOTO_CALENDAR_CACHE[catalog_db.db_path] = (generation, body)
+    return app.response_class(body, mimetype='application/json')
+
+
+# db_path -> (photo_calendar_generation.n, the response body). One entry per
+# catalog, ~100 KB each. Kept until the triggers in
+# models.ensure_photo_calendar_generation move the counter: any file added,
+# removed, re-dated, retyped, moved or regrouped.
+_PHOTO_CALENDAR_CACHE = {}
+
+
+def _photo_calendar_generation(conn, db_path):
+    """
+    The calendar's cache key, or None (do not cache) when unreadable.
+
+    The counter, and WHICH FILE it was read from: a database replaced at the
+    same path (a restore, a rebuilt catalog) starts its own counter and could
+    reach the cached number again with different days in it.
+    """
+    try:
+        row = conn.execute(
+            'SELECT n FROM photo_calendar_generation WHERE id = 1').fetchone()
+        st = os.stat(db_path)
+    except (sqlite3.Error, OSError):
+        return None
+    return (st.st_dev, st.st_ino, row[0]) if row else None
 
 
 @app.route('/api/catalogs/<int:catalog_id>/photos/<int:file_id>/day',
@@ -6740,7 +6956,7 @@ def get_catalog_videos(catalog_id):
         SELECT
             fc.id, fc.file_path, fc.file_name, fc.file_size, fc.file_type,
             fc.modification_time, fc.master_datetime, fc.master_datetime_source,
-            fc.description, fc.duration_seconds,
+            fc.date_invalid, fc.description, fc.duration_seconds,
             ed.creation_date, ed.latitude, ed.longitude,
             ed.camera_make, ed.camera_model, ed.width, ed.height, ed.geohash,
             proxy.alternative_file_path  AS proxy_path,
@@ -6794,6 +7010,7 @@ def get_catalog_videos(catalog_id):
             'modification_time': row['modification_time'],
             'master_datetime': row['master_datetime'],
             'master_datetime_source': row['master_datetime_source'],
+            'date_invalid': bool(row['date_invalid']),
             'creation_date': _iso(row['creation_date']),
             'latitude': row['latitude'],
             'longitude': row['longitude'],
@@ -6845,6 +7062,8 @@ def get_photo_detail(catalog_id, photo_id):
             fc.creation_time,
             fc.description,
             fc.master_datetime,
+            fc.master_datetime_source,
+            fc.date_invalid,
             fc.removed_at,
             ed.creation_date,
             ed.latitude,
@@ -6901,6 +7120,9 @@ def get_photo_detail(catalog_id, photo_id):
         'creation_time': row['creation_time'],
         'description': row['description'],
         'master_datetime': row['master_datetime'],
+        'master_datetime_source': row['master_datetime_source'],
+        # A person marked this date as wrong (date_flags.py).
+        'date_invalid': bool(row['date_invalid']),
         'creation_date': convert_exif_date_to_iso(row['creation_date']),
         'latitude': row['latitude'],
         'longitude': row['longitude'],
@@ -7310,6 +7532,10 @@ def _apply_photo_date(conn, catalog, photo_id, local_dt):
            WHERE id = ?''',
         (new_rel_path, new_file_name, master_dt_str, photo_id)
     )
+    # A person just gave it its date: "this date is wrong" no longer holds, for
+    # this file or the rest of its group (date_flags.py).
+    import date_flags
+    date_flags.set_invalid(conn, [photo_id], False, commit=False)
 
     if exif_row:
         cursor.execute(
@@ -7790,6 +8016,48 @@ def _is_id(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+# The most files one "date is wrong" request marks: a saved search's Select all
+# hands over at most search.ADD_CAP ids, and so may this.
+DATE_FLAG_MAX = 10000
+
+
+@app.route('/api/catalogs/<int:catalog_id>/photos/date-invalid', methods=['PUT'])
+def set_photos_date_invalid(catalog_id):
+    """
+    {file_ids: [...], invalid: true|false}: mark the files' dates as wrong, or
+    clear the mark (date_flags.py). A group member carries its whole group.
+    Answers {changed, file_ids, invalid}: how many files changed state, and
+    every id the request now covers.
+    """
+    import date_flags
+    body = request.get_json(silent=True) or {}
+    ids, invalid = body.get('file_ids'), body.get('invalid')
+    if not isinstance(invalid, bool):
+        return jsonify({'error': 'invalid must be true or false'}), 400
+    if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
+        return jsonify({'error': 'file_ids must be a non-empty list of ids'}), 400
+    if len(ids) > DATE_FLAG_MAX:
+        return jsonify({'error': f'at most {DATE_FLAG_MAX:,} files at a time'}), 400
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog or not catalog.target_directory:
+        return jsonify({'error': 'Catalog not found'}), 404
+    conn = CatalogDatabase(catalog.target_directory).get_connection()
+    try:
+        known = set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            known.update(r[0] for r in conn.execute(
+                f"SELECT id FROM file_contents WHERE id IN ({','.join('?' * len(chunk))})", chunk))
+        missing = sorted(set(ids) - known)
+        if missing:
+            return jsonify({'error': f'{len(missing)} file(s) not in this catalog',
+                            'missing': missing[:20]}), 404
+        changed, covered = date_flags.set_invalid(conn, ids, invalid)
+    finally:
+        conn.close()
+    return jsonify({'changed': changed, 'file_ids': covered, 'invalid': invalid})
+
+
 @app.route('/api/catalogs/<int:catalog_id>/photos/dates', methods=['POST'])
 def update_photo_dates(catalog_id):
     """
@@ -8033,39 +8301,10 @@ def remove_catalog_file(catalog_id, file_id):
         if all(f['removed_at'] for f in files):
             return jsonify({'error': 'Already removed from the catalog'}), 409
 
-        # ── Derivatives: remember the files, drop the rows ────────────────────
-        derivative_paths = [r['alternative_file_path'] for r in cursor.execute(
-            f'SELECT alternative_file_path FROM alternative_versions '
-            f'WHERE original_file_id IN ({marks})', ids)]
-        cursor.execute(
-            f'DELETE FROM alternative_versions WHERE original_file_id IN ({marks})', ids)
-
-        # ── Events ────────────────────────────────────────────────────────────
-        event_rows = [dict(r) for r in cursor.execute(
-            f'SELECT DISTINCT e.id, e.name FROM events e '
-            f'JOIN event_files ef ON ef.event_id = e.id WHERE ef.file_id IN ({marks})', ids)]
-        cursor.execute(f'DELETE FROM event_files WHERE file_id IN ({marks})', ids)
-        # A cleared cover is re-picked from the remaining files the next time
-        # the event is listed (EventModel.resolve_covers).
-        cursor.execute(
-            f'UPDATE events SET cover_file_id = NULL WHERE cover_file_id IN ({marks})', ids)
-        _recount_events(cursor, [e['id'] for e in event_rows])
-
-        # ── Albums ────────────────────────────────────────────────────────────
-        album_rows = [dict(r) for r in _sqlite_try(
-            cursor,
-            f'SELECT DISTINCT a.id, a.name FROM section_photos sp '
-            f'JOIN album_sections s ON s.id = sp.section_id '
-            f'JOIN albums a ON a.id = s.album_id WHERE sp.file_id IN ({marks})', ids)]
-        _sqlite_try(cursor, f'DELETE FROM section_photos WHERE file_id IN ({marks})', ids)
-        _sqlite_try(cursor,
-                    f'UPDATE album_sections SET cover_file_id = NULL '
-                    f'WHERE cover_file_id IN ({marks})', ids)
-
-        # A profile photo is shown from the derivatives that are about to go.
-        cursor.execute(
-            f'UPDATE people SET profile_photo_file_id = NULL '
-            f'WHERE profile_photo_file_id IN ({marks})', ids)
+        # Derivatives' rows, event and album memberships, covers and profile
+        # photos (catalog_cleanup.detach_rows, shared with a catalog move).
+        derivative_paths, event_rows, album_rows = catalog_cleanup.detach_rows(
+            cursor, ids, _recount_events)
 
         cursor.execute(
             f'UPDATE file_contents SET removed_at = CURRENT_TIMESTAMP '
@@ -8256,67 +8495,9 @@ def restore_catalog_file(catalog_id, file_id):
 
 
 def _purge_file_rows(cursor, ids):
-    """Delete removed files' rows and everything that still points at them."""
-    marks = _in_clause(ids)
-    faces = [r['id'] for r in cursor.execute(
-        f'SELECT id FROM face_detections WHERE file_id IN ({marks})', ids)]
-    crop_paths = []
-    if faces:
-        fm = _in_clause(faces)
-        for table in ('face_contents', 'ai_face_contents'):
-            crop_paths += [r['file_path'] for r in _sqlite_try(
-                cursor, f'SELECT file_path FROM {table} WHERE face_detection_id IN ({fm})', faces)]
-            _sqlite_try(cursor, f'DELETE FROM {table} WHERE face_detection_id IN ({fm})', faces)
-        for table in ('face_cluster_members', 'auto_tag_audit'):
-            _sqlite_try(cursor, f'DELETE FROM {table} WHERE face_detection_id IN ({fm})', faces)
-        _sqlite_try(cursor,
-                    f'DELETE FROM face_similarity_scores WHERE query_face_detection_id IN ({fm}) '
-                    f'OR reference_face_detection_id IN ({fm})', faces + faces)
-        _sqlite_try(cursor,
-                    f'DELETE FROM face_similarity_scores_audit '
-                    f'WHERE source_face_detection_id IN ({fm})', faces)
-        _sqlite_try(cursor,
-                    f'UPDATE face_similarity_scores_audit SET reference_face_detection_id = NULL '
-                    f'WHERE reference_face_detection_id IN ({fm})', faces)
-        cursor.execute(f'DELETE FROM face_detections WHERE id IN ({fm})', faces)
-    _sqlite_try(cursor,
-                f'UPDATE face_similarity_scores_audit SET source_file_id = NULL '
-                f'WHERE source_file_id IN ({marks})', ids)
-
-    # Removal already cleared these; repeated in case of a row removed by an
-    # older build or edited by hand.
-    for sql in (f'DELETE FROM alternative_versions WHERE original_file_id IN ({marks})',
-                f'DELETE FROM event_files WHERE file_id IN ({marks})',
-                f'DELETE FROM section_photos WHERE file_id IN ({marks})',
-                f'UPDATE events SET cover_file_id = NULL WHERE cover_file_id IN ({marks})',
-                f'UPDATE album_sections SET cover_file_id = NULL WHERE cover_file_id IN ({marks})',
-                f'UPDATE people SET profile_photo_file_id = NULL '
-                f'WHERE profile_photo_file_id IN ({marks})',
-                f'DELETE FROM exif_data WHERE file_id IN ({marks})',
-                f'UPDATE file_operations SET file_id = NULL WHERE file_id IN ({marks})',
-                # A checkpoint row still 'placed' would be rendered again by the
-                # next import (phase_render) once the file row is gone.
-                f'DELETE FROM import_items WHERE file_id IN ({marks})'):
-        _sqlite_try(cursor, sql, ids)
-
-    groups = [r['image_group_id'] for r in cursor.execute(
-        f'SELECT DISTINCT image_group_id FROM file_contents '
-        f'WHERE id IN ({marks}) AND image_group_id IS NOT NULL', ids)]
-    cursor.execute(f'DELETE FROM file_contents WHERE id IN ({marks})', ids)
-    for gid in groups:
-        left = cursor.execute('SELECT id FROM file_contents WHERE image_group_id = ?',
-                              (gid,)).fetchall()
-        if len(left) < 2:
-            # A group of one is not a group.
-            cursor.execute('UPDATE file_contents SET image_group_id = NULL '
-                           'WHERE image_group_id = ?', (gid,))
-            _sqlite_try(cursor, 'DELETE FROM image_groups WHERE id = ?', (gid,))
-        else:
-            _sqlite_try(cursor,
-                        'UPDATE image_groups SET primary_file_id = ? WHERE id = ? '
-                        'AND primary_file_id NOT IN (SELECT id FROM file_contents)',
-                        (left[0]['id'], gid))
-    return crop_paths
+    """Delete removed files' rows and everything that still points at them
+    (catalog_cleanup.purge_rows). Returns the crop paths to delete from disk."""
+    return catalog_cleanup.purge_rows(cursor, ids)
 
 
 @app.route('/api/catalogs/<int:catalog_id>/removed-files/purge', methods=['POST'])
@@ -8362,6 +8543,8 @@ def purge_removed_files(catalog_id):
         conn.commit()
     finally:
         conn.close()
+    if purge:
+        image_index.delete_for_catalog(catalog.target_directory, [c['id'] for c in purge])
 
     for rel in crop_paths:
         try:
@@ -8644,6 +8827,10 @@ def _photo_edit_rebuild(catalog, file_id):
         photo_edits.finish(conn, file_id)
         conn.close()
         conn = None
+        # Reverse image search measured the old pixels: forget the vector and
+        # queue a re-index (after the edit session's quiet period).
+        if photo_edits.forget_image_vector(catalog.target_directory, file_id):
+            _queue_images_changed(catalog, file_id)
         for person_id in people:
             set_profile_photo_internal(catalog, catalog_db, person_id, file_id)
         print(f'[photo-edit] file {file_id}: orientation {value}, '
@@ -8657,6 +8844,15 @@ def _photo_edit_rebuild(catalog, file_id):
     finally:
         if conn is not None:
             conn.close()
+
+
+def _queue_images_changed(catalog, file_id):
+    """An edited photo needs measuring again for image search. Never raises."""
+    try:
+        workflow_triggers.fire(catalog, 'images_changed', detail={'file_id': file_id})
+        _emit_queue(catalog)
+    except Exception as exc:
+        print(f'[queue] could not queue the images_changed chain: {exc}')
 
 
 def _start_photo_edit_rebuild(catalog, file_id):
@@ -8848,7 +9044,7 @@ def get_catalog_images_years_months(catalog_id):
                 CAST(SUBSTR(fc.master_datetime, 6, 2) AS INTEGER) AS month,
                 CAST(SUBSTR(fc.master_datetime, 9, 2) AS INTEGER) AS day
             FROM file_contents fc
-            WHERE LOWER(fc.file_type) IN ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.heic', '.heif', '.raw', '.cr2', '.cr3', '.nef', '.arw', '.dng')
+            WHERE LOWER(fc.file_type) IN ''' + _PHOTO_TYPES_SQL + '''
               AND fc.removed_at IS NULL
               AND year > 0
               AND month > 0
@@ -8914,7 +9110,7 @@ def get_catalog_images(catalog_id):
         cursor = conn.cursor()
         
         # Build WHERE clause for year/month/day filtering
-        image_types = "'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.heic', '.heif', '.raw', '.cr2', '.cr3', '.nef', '.arw', '.dng'"
+        image_types = _PHOTO_TYPES_SQL[1:-1]
         where_clause = f"WHERE LOWER(fc.file_type) IN ({image_types}) AND fc.removed_at IS NULL"
         params = []
 
@@ -9256,6 +9452,12 @@ def get_image_faces(catalog_id, file_id):
     face_detection_model = FaceDetectionModel(catalog_db)
     
     faces = face_detection_model.get_faces_by_file(file_id)
+    # person_id / person_name are HUMAN tags only. An AI tag is a separate
+    # field, and only while the catalog shows them (ai-face-tags-spec.md 6.1).
+    ai = (_ai_tags_for_faces(catalog_db, [f['id'] for f in faces])
+          if face_ai_tags.visible(catalog.target_directory) else {})
+    for f in faces:
+        f['ai_tag'] = ai.get(f['id'])
     return jsonify({'faces': faces})
 
 def _promote_confirmed_face_to_reference(catalog_db_path: str, target_dir: str,
@@ -9274,7 +9476,9 @@ def _promote_confirmed_face_to_reference(catalog_db_path: str, target_dir: str,
     try:
         from PIL import Image, ImageOps
 
-        conn = sqlite3.connect(catalog_db_path)
+        # The same 30 s wait for a writer as every other catalog connection;
+        # the default 5 s lost confirmations behind a face_best_match rebuild.
+        conn = sqlite3.connect(catalog_db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -9316,9 +9520,15 @@ def _promote_confirmed_face_to_reference(catalog_db_path: str, target_dir: str,
         cursor.execute('SELECT COUNT(*) FROM face_contents WHERE face_detection_id = ?',
                        (face_id,))
         if cursor.fetchone()[0] > 0:
-            # Already promoted; just make sure source is 'Manual'
+            # Already promoted; just make sure source is 'Manual'. A re-tag
+            # (A -> B, e.g. from Similar people) moves the reference too:
+            # face_contents keeps its own person_id, which the person's face
+            # gallery reads (similar-people-spec.md 2.3).
             cursor.execute("UPDATE face_detections SET source = 'Manual' WHERE id = ?",
                            (face_id,))
+            cursor.execute('UPDATE face_contents SET person_id = ? '
+                           'WHERE face_detection_id = ? AND person_id IS NOT ?',
+                           (person_id, face_id, person_id))
             conn.commit()
             conn.close()
             return
@@ -9448,7 +9658,7 @@ def _promote_confirmed_face_to_reference(catalog_db_path: str, target_dir: str,
         # Carry over any embedding already stored in ai_face_contents so that
         # this newly confirmed face is immediately usable as a reference with
         # a pre-computed embedding, without needing a backfill run.
-        conn2 = sqlite3.connect(catalog_db_path)
+        conn2 = sqlite3.connect(catalog_db_path, timeout=30)
         ai_row = conn2.execute(
             'SELECT embedding FROM ai_face_contents WHERE face_detection_id = ?',
             (face_id,)
@@ -9487,10 +9697,10 @@ def _fire_face_confirmed(catalog, face_count=1):
     twenty faces, see no change, and have no way to know a workflow run was the
     missing step. This closes that loop.
 
-    Raised only from the HTTP request path. The contextual workflow also writes
-    person_id (as source='Auto-Confirmed'), and if that could reach here the
-    chain would re-enqueue the workflow that produced it, forever. It cannot:
-    workflow scripts run as separate processes and never call this.
+    Raised only from the HTTP request path. No workflow writes person_id any
+    more (AI tags live in face_ai_tags - ai-face-tags-spec.md), and workflow
+    scripts run as separate processes that never call this, so a chain cannot
+    re-enqueue the workflow that produced it.
     """
     try:
         workflow_triggers.fire(catalog, 'face_confirmed',
@@ -10427,6 +10637,24 @@ def get_unidentified_faces(catalog_id):
         best['metric'] = metric
         r['best_match'] = best
         faces.append(r)
+    # A face with an AI tag still waits here - no person has named it - and is
+    # marked with it (ai-face-tags-spec.md 8.1).
+    ai = (_ai_tags_for_faces(catalog_db, [f['face_id'] for f in faces])
+          if face_ai_tags.visible(catalog.target_directory) else {})
+    for f in faces:
+        f['ai_tag'] = ai.get(f['face_id'])
+    # Also about as close to someone else: Identify people asks once before
+    # tagging (similar-people-spec.md 8).
+    conn = catalog_db.get_connection()
+    try:
+        alike = face_similar_people.lookalikes(
+            conn, {f['face_id']: person_id for f in faces}, _sp_model_id(catalog))
+    except sqlite3.Error:
+        alike = {}
+    finally:
+        conn.close()
+    for f in faces:
+        f['lookalike'] = alike.get(f['face_id'])
     return jsonify({'success': True, 'metric': metric, 'faces': faces,
                     'total': total, 'limit': limit, 'offset': offset,
                     'stale': not fresh})
@@ -10553,131 +10781,659 @@ def get_similarity_scores_summary(catalog_id):
     })
 
 
-def _load_contextual_workflow():
-    """Import the contextual workflow module to reuse its revert logic."""
-    import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        'workflows', 'ai_contextual_recognition_workflow.py')
-    spec = importlib.util.spec_from_file_location('ai_contextual_recognition_workflow', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+# ─── AI face tags (ai-face-tags-spec.md) ──────────────────────────────────────
+# The model's best guesses, kept apart from human tags. A human tag is
+# face_detections.person_id; an AI tag is a face_ai_tags row (face_ai_tags.py).
+# The only way an AI tag becomes a human tag is accept, which goes through
+# _assign_face_to_person exactly like tagging by hand.
+
+AI_TAG_PAGE_MAX = 200
+AI_TAG_BULK_MAX = 500
 
 
-@app.route('/api/catalogs/<int:catalog_id>/auto-tags', methods=['GET'])
-def list_auto_tags(catalog_id):
+def apply_ai_tags_mode(catalog, mode):
     """
-    Faces tagged by the model without human review, newest first, with the
-    evidence that justified each one.
-
-    Optional query params:
-      execution_id (int)  - only this run
-      include_reverted    - '1' to include already-reverted entries
+    THE ONLY WRITER of ai_tags_mode. Off empties face_ai_tags (rejections are
+    kept). Off -> shadow or on queues Re-rank, whose last step builds the tags,
+    so they appear without waiting for the next import or tag.
     """
-    catalog = Catalog.get_by_id(catalog_id)
-    if not catalog:
-        return jsonify({'error': 'Catalog not found'}), 404
-    if not catalog.target_directory:
-        return jsonify({'error': 'Catalog target directory not set'}), 400
+    db_path = os.path.join(catalog.target_directory, 'workflow_results.db')
+    before = face_ai_tags.set_mode(db_path, mode)
+    if before == 'off' and mode != 'off':
+        try:
+            workflow_triggers.fire(catalog, 'ai_tags_enabled')
+            _emit_queue(catalog)
+        except Exception as e:
+            print(f'[ai-tags] could not queue Re-rank: {e}')
+    return before
 
-    catalog_db = CatalogDatabase(catalog.target_directory)
+
+def _ai_tags_for_faces(catalog_db, face_ids):
+    """{face_id: ai_tag dict} for those of face_ids that have an AI tag."""
+    if not face_ids:
+        return {}
     conn = catalog_db.get_connection()
-    cursor = conn.cursor()
-
-    clauses = ["ata.action = 'auto_confirmed'"]
-    params = []
-    if request.args.get('include_reverted') != '1':
-        clauses.append('ata.reverted_at IS NULL')
-    if request.args.get('execution_id'):
-        clauses.append('ata.execution_id = ?')
-        params.append(request.args.get('execution_id'))
-
     try:
-        cursor.execute(f'''
-            SELECT ata.id, ata.execution_id, ata.face_detection_id, ata.person_id,
-                   ata.confidence, ata.contextual_distance, ata.evidence,
-                   ata.reverted_at, ata.created_at,
-                   p.name AS person_name,
-                   fd.source, fd.file_id, fd.x, fd.y, fd.w, fd.h,
-                   fd.image_width, fd.image_height,
-                   fc.file_name, fc.file_path,
-                   afc.file_path AS ai_crop_path
-            FROM auto_tag_audit ata
-            INNER JOIN face_detections fd ON fd.id = ata.face_detection_id
-            INNER JOIN file_contents fc ON fc.id = fd.file_id
-            LEFT JOIN people p ON p.id = ata.person_id
-            LEFT JOIN ai_face_contents afc ON afc.face_detection_id = fd.id
-            WHERE {' AND '.join(clauses)}
-            ORDER BY ata.created_at DESC, ata.id DESC
-        ''', params)
-        rows = [dict(r) for r in cursor.fetchall()]
-    except Exception:
+        out = {}
+        for chunk in (face_ids[i:i + 900] for i in range(0, len(face_ids), 900)):
+            for r in conn.execute(
+                    f'SELECT t.face_id, t.person_id, p.name, t.confidence, t.distance, '
+                    f'       t.margin, t.runner_up_id, ru.name AS runner_up_name '
+                    f'  FROM face_ai_tags t JOIN people p ON p.id = t.person_id '
+                    f'  LEFT JOIN people ru ON ru.id = t.runner_up_id '
+                    f' WHERE t.face_id IN ({",".join("?" * len(chunk))})', chunk):
+                out[r['face_id']] = {
+                    'person_id': r['person_id'], 'person_name': r['name'],
+                    'confidence': r['confidence'], 'distance': r['distance'],
+                    'margin': r['margin'], 'runner_up_id': r['runner_up_id'],
+                    'runner_up_name': r['runner_up_name']}
+        return out
+    except sqlite3.OperationalError:
+        return {}           # a catalog whose schema has not been upgraded yet
+    finally:
         conn.close()
-        return jsonify({'success': True, 'total': 0, 'auto_tags': [],
-                        'message': 'No auto-tags yet.'})
-
-    for row in rows:
-        row['ai_crop_path'] = _resolve_path(row.get('ai_crop_path'),
-                                            catalog.target_directory)
-        row['file_path'] = _resolve_path(row.get('file_path'),
-                                         _original_root(catalog))
-    conn.close()
-    return jsonify({'success': True, 'total': len(rows), 'auto_tags': rows})
 
 
-@app.route('/api/catalogs/<int:catalog_id>/auto-tags/revert', methods=['POST'])
-def revert_auto_tags_bulk(catalog_id):
-    """
-    Undo auto-confirmations in bulk, restoring each face to unidentified.
-
-    Body: {"execution_id": <int>}  - the run to undo.
-    Faces a human has since confirmed are left alone.
-    """
+def _ai_catalog(catalog_id):
+    """(catalog, catalog_db, mode) or (None, None, error response)."""
     catalog = Catalog.get_by_id(catalog_id)
     if not catalog:
-        return jsonify({'error': 'Catalog not found'}), 404
+        return None, None, (jsonify({'error': 'Catalog not found'}), 404)
     if not catalog.target_directory:
-        return jsonify({'error': 'Catalog target directory not set'}), 400
+        return None, None, (jsonify({'error': 'Catalog target directory not set'}), 400)
+    return catalog, CatalogDatabase(catalog.target_directory), \
+        face_ai_tags.mode_for(catalog.target_directory)
 
+
+def _record_review(conn, face_id, person_id, verdict):
+    conn.execute('INSERT INTO face_ai_reviews (face_id, person_id, verdict) VALUES (?, ?, ?) '
+                 'ON CONFLICT(face_id) DO UPDATE SET person_id = excluded.person_id, '
+                 'verdict = excluded.verdict, created_at = datetime(\'now\')',
+                 (face_id, person_id, verdict))
+
+
+def _accept_ai_tag(catalog, catalog_db, face_id, person_id, review=False):
+    """
+    Turn one AI tag into a human tag. Returns (ok, error message). Refuses when
+    the face's AI tag is gone or names someone else - the page was stale, and
+    a person must never confirm a name they were not shown.
+    """
+    conn = catalog_db.get_connection()
+    try:
+        row = conn.execute('SELECT person_id FROM face_ai_tags WHERE face_id = ?',
+                           (face_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return False, 'This face has no AI tag any more.'
+    if person_id is not None and int(person_id) != row['person_id']:
+        return False, 'The AI tag on this face has changed; reload to see it.'
+    person_id = row['person_id']
+    person = PeopleModel(catalog_db).get_person_by_id(person_id)
+    if not person:
+        return False, 'Person not found.'
+    no_profile = (person.get('profile_photo_path') is None
+                  and person.get('profile_photo_file_id') is None)
+    if not _assign_face_to_person(catalog, catalog_db, FaceDetectionModel(catalog_db),
+                                  face_id, person_id, set_profile_if_missing=no_profile):
+        return False, 'Face not found.'
+    if review:
+        conn = catalog_db.get_connection()
+        try:
+            _record_review(conn, face_id, person_id, 'yes')
+            conn.commit()
+        finally:
+            conn.close()
+    return True, None
+
+
+@app.route('/api/catalogs/<int:catalog_id>/faces/<int:face_id>/ai-tag/accept', methods=['POST'])
+def accept_ai_tag(catalog_id, face_id):
+    """Yes, that is them: the AI tag becomes a human tag. Body {person_id, review?}."""
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
     data = request.get_json(silent=True) or {}
-    execution_id = data.get('execution_id')
-    if execution_id is None:
-        return jsonify({'error': 'execution_id is required'}), 400
+    ok, err = _accept_ai_tag(catalog, catalog_db, face_id, data.get('person_id'),
+                             review=bool(data.get('review')))
+    if not ok:
+        return jsonify({'error': err}), 409
+    _fire_face_confirmed(catalog, 1)
+    face = next((f for f in FaceDetectionModel(catalog_db).get_faces_by_file(
+        _face_file_id(catalog_db, face_id)) if f['id'] == face_id), None)
+    if face is not None:
+        face['ai_tag'] = None
+    return jsonify({'success': True, 'face': face})
 
-    catalog_db_path = os.path.join(catalog.target_directory, 'workflow_results.db')
+
+def _face_file_id(catalog_db, face_id):
+    conn = catalog_db.get_connection()
     try:
-        module = _load_contextual_workflow()
-        count = module.revert_auto_tags(catalog_db_path,
-                                        execution_id=int(execution_id))
-    except Exception as e:
-        return jsonify({'error': f'Revert failed: {str(e)}'}), 500
-
-    return jsonify({'success': True, 'reverted': count,
-                    'execution_id': execution_id})
+        row = conn.execute('SELECT file_id FROM face_detections WHERE id = ?',
+                           (face_id,)).fetchone()
+        return row['file_id'] if row else None
+    finally:
+        conn.close()
 
 
-@app.route('/api/catalogs/<int:catalog_id>/faces/<int:face_id>/auto-tag',
-           methods=['DELETE'])
-def revert_auto_tag_single(catalog_id, face_id):
-    """Undo one auto-confirmation, returning that face to the review queue."""
-    catalog = Catalog.get_by_id(catalog_id)
-    if not catalog:
-        return jsonify({'error': 'Catalog not found'}), 404
-    if not catalog.target_directory:
-        return jsonify({'error': 'Catalog target directory not set'}), 400
+@app.route('/api/catalogs/<int:catalog_id>/faces/ai-tag/accept-bulk', methods=['POST'])
+def accept_ai_tags_bulk(catalog_id):
+    """Body {person_id, face_ids}: accept each face whose AI tag is still person_id."""
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
+    data = request.get_json(silent=True) or {}
+    person_id = data.get('person_id')
+    face_ids = data.get('face_ids') or []
+    if person_id is None or not isinstance(face_ids, list) or not face_ids:
+        return jsonify({'error': 'person_id and face_ids are required'}), 400
+    if len(face_ids) > AI_TAG_BULK_MAX:
+        return jsonify({'error': f'At most {AI_TAG_BULK_MAX} faces at a time'}), 400
+    accepted, skipped = [], []
+    for fid in face_ids:
+        try:
+            fid = int(fid)
+        except (TypeError, ValueError):
+            continue
+        ok, err = _accept_ai_tag(catalog, catalog_db, fid, person_id)
+        (accepted if ok else skipped).append(fid if ok else {'face_id': fid, 'reason': err})
+    if accepted:
+        _fire_face_confirmed(catalog, len(accepted))
+    return jsonify({'success': True, 'accepted': accepted, 'skipped': skipped})
 
-    catalog_db_path = os.path.join(catalog.target_directory, 'workflow_results.db')
+
+@app.route('/api/catalogs/<int:catalog_id>/faces/<int:face_id>/ai-tag/reject', methods=['POST'])
+def reject_ai_tag(catalog_id, face_id):
+    """
+    Not them. Body {person_id, review?}. The "no" lasts: face_ai_rejections
+    keeps the AI from proposing that person for this face again, through every
+    rebuild. The pair's score row goes too, as "not this person" in Identify
+    people does, so the two screens agree. Idempotent.
+    """
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
+    data = request.get_json(silent=True) or {}
+    conn = catalog_db.get_connection()
     try:
-        module = _load_contextual_workflow()
-        count = module.revert_auto_tags(catalog_db_path, face_detection_id=face_id)
-    except Exception as e:
-        return jsonify({'error': f'Revert failed: {str(e)}'}), 500
+        person_id = data.get('person_id')
+        if person_id is None:
+            row = conn.execute('SELECT person_id FROM face_ai_tags WHERE face_id = ?',
+                               (face_id,)).fetchone()
+            if row is None:
+                return jsonify({'error': 'person_id is required'}), 400
+            person_id = row['person_id']
+        person_id = int(person_id)
+        conn.execute('INSERT OR IGNORE INTO face_ai_rejections (face_id, person_id) VALUES (?, ?)',
+                     (face_id, person_id))
+        conn.execute('DELETE FROM face_ai_tags WHERE face_id = ? AND person_id = ?',
+                     (face_id, person_id))
+        conn.execute('DELETE FROM face_similarity_scores '
+                     'WHERE query_face_detection_id = ? AND person_id = ?', (face_id, person_id))
+        if data.get('review'):
+            _record_review(conn, face_id, person_id, 'no')
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'face_id': face_id, 'person_id': person_id})
 
-    if count == 0:
-        return jsonify({'success': True, 'reverted': 0,
-                        'message': 'Face was not auto-confirmed, or has since '
-                                   'been confirmed by a person.'})
-    return jsonify({'success': True, 'reverted': count})
+
+@app.route('/api/catalogs/<int:catalog_id>/faces/<int:face_id>/ai-tag/unsure', methods=['POST'])
+def unsure_ai_tag(catalog_id, face_id):
+    """Can't tell, in the sample (spec 8.3): counted in the tally, nothing else."""
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
+    conn = catalog_db.get_connection()
+    try:
+        row = conn.execute('SELECT person_id FROM face_ai_tags WHERE face_id = ?',
+                           (face_id,)).fetchone()
+        if row is None:
+            return jsonify({'error': 'This face has no AI tag any more.'}), 409
+        _record_review(conn, face_id, row['person_id'], 'unsure')
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+
+def _review_stats(conn):
+    counts = dict(conn.execute('SELECT verdict, COUNT(*) FROM face_ai_reviews GROUP BY verdict'))
+    yes, no, unsure = counts.get('yes', 0), counts.get('no', 0), counts.get('unsure', 0)
+    n = yes + no
+    out = {'checked': yes + no + unsure, 'yes': yes, 'no': no, 'unsure': unsure,
+           'precision': (yes / n) if n else None, 'low': None, 'high': None}
+    if n:
+        z = 1.96
+        p = yes / n
+        d = 1 + z * z / n
+        c = p + z * z / (2 * n)
+        r = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+        out['low'], out['high'] = max(0.0, (c - r) / d), min(1.0, (c + r) / d)
+    return out
+
+
+@app.route('/api/catalogs/<int:catalog_id>/ai-tags/summary', methods=['GET'])
+def ai_tags_summary(catalog_id):
+    """The switch, how many faces are AI-tagged, per person, and the sample's tally."""
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
+    conn = catalog_db.get_connection()
+    try:
+        people = [dict(r) for r in conn.execute('''
+            SELECT t.person_id, p.name, COUNT(*) AS faces, COUNT(DISTINCT t.file_id) AS photos
+              FROM face_ai_tags t JOIN people p ON p.id = t.person_id
+              JOIN file_contents fc ON fc.id = t.file_id AND fc.removed_at IS NULL
+             GROUP BY t.person_id ORDER BY faces DESC''')] if mode != 'off' else []
+        last = conn.execute('SELECT MAX(created_at), MAX(execution_id), MAX(gates_version), '
+                            'MAX(model_id) FROM face_ai_tags').fetchone()
+        return jsonify({
+            'mode': mode, 'total': sum(p['faces'] for p in people), 'people': people,
+            'built_at': last[0], 'execution_id': last[1], 'gates_version': last[2],
+            'model_id': last[3], 'review': _review_stats(conn),
+        })
+    except sqlite3.OperationalError:
+        return jsonify({'mode': mode, 'total': 0, 'people': [], 'review': None})
+    finally:
+        conn.close()
+
+
+@app.route('/api/catalogs/<int:catalog_id>/ai-tags/review-stats', methods=['GET'])
+def ai_tags_review_stats(catalog_id):
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
+    conn = catalog_db.get_connection()
+    try:
+        return jsonify(_review_stats(conn))
+    finally:
+        conn.close()
+
+
+@app.route('/api/catalogs/<int:catalog_id>/ai-tags', methods=['GET'])
+def list_ai_tags(catalog_id):
+    """
+    A page of AI tags: ?person_id= &order=confidence|random &unreviewed=1
+    &limit= &offset=. order=random uses the catalog's fixed seed, so the
+    sample of spec 8.3 is the same on every visit. Empty while the switch is off.
+    """
+    catalog, catalog_db, mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return mode
+    try:
+        limit = max(1, min(AI_TAG_PAGE_MAX, int(request.args.get('limit', 60))))
+        offset = max(0, int(request.args.get('offset', 0)))
+        person_id = request.args.get('person_id')
+        person_id = int(person_id) if person_id not in (None, '') else None
+    except ValueError:
+        return jsonify({'error': 'person_id, limit and offset must be numbers'}), 400
+    if mode == 'off':
+        return jsonify({'mode': mode, 'tags': [], 'total': 0, 'limit': limit, 'offset': offset})
+    where, args = ['fc.removed_at IS NULL'], []
+    if person_id is not None:
+        where.append('t.person_id = ?')
+        args.append(person_id)
+    if request.args.get('unreviewed') == '1':
+        where.append('NOT EXISTS (SELECT 1 FROM face_ai_reviews r WHERE r.face_id = t.face_id)')
+    conn = catalog_db.get_connection()
+    try:
+        if request.args.get('order') == 'random':
+            seed = face_ai_tags.review_seed(conn)
+            order = f'((t.face_id * {seed}) % 1000003), t.face_id'
+        else:
+            order = 't.confidence DESC, t.distance ASC, t.face_id'
+        base = (f'FROM face_ai_tags t JOIN file_contents fc ON fc.id = t.file_id '
+                f'JOIN face_detections fd ON fd.id = t.face_id '
+                f'LEFT JOIN ai_face_contents afc ON afc.face_detection_id = t.face_id '
+                f'JOIN people p ON p.id = t.person_id '
+                f'LEFT JOIN people ru ON ru.id = t.runner_up_id '
+                f'WHERE {" AND ".join(where)}')
+        total = conn.execute(f'SELECT COUNT(*) {base}', args).fetchone()[0]
+        rows = conn.execute(
+            f'SELECT t.face_id, t.file_id, t.person_id, p.name AS person_name, t.confidence, '
+            f'       t.distance, t.margin, ru.name AS runner_up_name, fc.file_name, '
+            f'       fc.file_path, fc.master_datetime, fd.x, fd.y, fd.w, fd.h, '
+            f'       fd.image_width, fd.image_height, afc.file_path AS ai_crop_path '
+            f'{base} ORDER BY {order} LIMIT ? OFFSET ?', args + [limit, offset]).fetchall()
+        # The same face fields Identify people's candidates carry, so the
+        # page draws them with the same FaceThumbnail.
+        tags = [dict(r) for r in rows]
+        return jsonify({'mode': mode, 'tags': tags, 'total': total,
+                        'limit': limit, 'offset': offset})
+    finally:
+        conn.close()
+
+
+# ── Similar people (similar-people-spec.md) ───────────────────────────────────
+# A second look at faces that could belong to either of two people. The list
+# is derived (Re-rank Phase 5); the answers are people's and are kept. Every
+# answer that names a face goes through _assign_face_to_person.
+
+SIMILAR_PAGE_MAX = 200
+SIMILAR_BULK_MAX = 100
+SIMILAR_REFERENCES = 8
+
+# An item is open while the face is still as it was when the list was built
+# (the tagged face still carries person_a; the unnamed face is still unnamed)
+# and no answer covers it. Answers are kept only while valid (trigger S2).
+_SP_OPEN = ("((i.kind = 'tagged' AND fd.person_id = i.person_a) "
+            " OR (i.kind = 'unnamed' AND fd.person_id IS NULL))")
+_SP_CHECK = ('SELECT 1 FROM face_identity_checks k WHERE k.face_id = i.face_id '
+             'AND k.pair_lo = i.pair_lo AND k.pair_hi = i.pair_hi')
+
+
+def _sp_face_fields():
+    return ('fd.id AS face_id, fd.file_id, fd.x, fd.y, fd.w, fd.h, fd.image_width, '
+            'fd.image_height, fc.file_path, fc.file_name, fc.file_type, '
+            'fc.master_datetime, afc.file_path AS ai_crop_path')
+
+
+def _sp_reference_faces(conn, person_id, limit=SIMILAR_REFERENCES):
+    """A person's human-tagged faces, the clearest first, spread across years."""
+    rows = conn.execute(
+        f'SELECT {_sp_face_fields()}, fd.confidence '
+        '  FROM face_detections fd JOIN file_contents fc ON fc.id = fd.file_id '
+        '  LEFT JOIN ai_face_contents afc ON afc.face_detection_id = fd.id '
+        " WHERE fd.person_id = ? AND fd.source = 'Manual' AND fc.removed_at IS NULL "
+        ' ORDER BY COALESCE(fd.confidence, 0) DESC, fd.id LIMIT 400', (person_id,)).fetchall()
+    by_year = {}
+    for r in rows:
+        year = (r['master_datetime'] or '')[:4] or '?'
+        by_year.setdefault(year, []).append(dict(r, year=year))
+    out, years = [], sorted(by_year, reverse=True)
+    while len(out) < limit and any(by_year.values()):
+        for y in years:
+            if by_year[y] and len(out) < limit:
+                out.append(by_year[y].pop(0))
+    return out
+
+
+def _sp_pair_args(args):
+    """(a, b) as ints, or raises ValueError."""
+    a, b = int(args.get('a')), int(args.get('b'))
+    if a == b:
+        raise ValueError('a and b must be two different people')
+    return a, b
+
+
+def _sp_model_id(catalog):
+    return face_ai_tags._active_model_id(
+        os.path.join(catalog.target_directory, 'workflow_results.db'))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar-people/pairs', methods=['GET'])
+def similar_people_pairs(catalog_id):
+    """Pairs of people with faces that could be either, the most open first (6.1)."""
+    catalog, catalog_db, _mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return _mode
+    calibrated = face_similar_people.gates_for(_sp_model_id(catalog)) is not None
+    conn = catalog_db.get_connection()
+    try:
+        pairs = {}
+
+        def entry(lo, hi):
+            return pairs.setdefault((lo, hi), {'tagged': 0, 'unnamed': 0,
+                                               'checked': 0, 'skipped': 0})
+        for r in conn.execute(
+                f'SELECT i.pair_lo, i.pair_hi, i.kind, COUNT(*) n '
+                f'  FROM similar_people_items i '
+                f'  JOIN face_detections fd ON fd.id = i.face_id '
+                f'  JOIN file_contents fc ON fc.id = i.file_id '
+                f' WHERE fc.removed_at IS NULL AND {_SP_OPEN} AND NOT EXISTS ({_SP_CHECK}) '
+                f' GROUP BY i.pair_lo, i.pair_hi, i.kind'):
+            entry(r['pair_lo'], r['pair_hi'])[r['kind']] = r['n']
+        for r in conn.execute(
+                "SELECT pair_lo, pair_hi, SUM(verdict <> 'unsure') checked, "
+                "       SUM(verdict = 'unsure') skipped "
+                "  FROM face_identity_checks GROUP BY pair_lo, pair_hi"):
+            e = entry(r['pair_lo'], r['pair_hi'])
+            e['checked'], e['skipped'] = r['checked'] or 0, r['skipped'] or 0
+        people = {r['id']: r for r in conn.execute(
+            "SELECT id, name, COALESCE(kind, 'person') kind FROM people")}
+        faces = {}
+        out = []
+        for (lo, hi), e in pairs.items():
+            if lo not in people or hi not in people:
+                continue
+            for p in (lo, hi):
+                if p not in faces:
+                    refs = _sp_reference_faces(conn, p, 1)
+                    faces[p] = refs[0] if refs else None
+            out.append(dict(e, a={'id': lo, 'name': people[lo]['name'], 'face': faces[lo]},
+                            b={'id': hi, 'name': people[hi]['name'], 'face': faces[hi]},
+                            open=e['tagged'] + e['unnamed']))
+        out.sort(key=lambda p: (p['open'] == 0, -p['open'], -p['checked'],
+                                p['a']['name'] or '', p['b']['name'] or ''))
+        return jsonify({'success': True, 'calibrated': calibrated,
+                        'built_at': face_similar_people.built_at(conn), 'pairs': out})
+    except sqlite3.OperationalError as e:
+        if 'no such table' not in str(e):
+            raise
+        return jsonify({'success': True, 'calibrated': calibrated, 'built_at': None, 'pairs': []})
+    finally:
+        conn.close()
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar-people', methods=['GET'])
+def similar_people_list(catalog_id):
+    """One pair's faces of one kind, the closest calls first (6.2)."""
+    catalog, catalog_db, _mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return _mode
+    try:
+        a, b = _sp_pair_args(request.args)
+        kind = request.args.get('kind', 'tagged')
+        if kind not in ('tagged', 'unnamed'):
+            raise ValueError('kind must be tagged or unnamed')
+        limit = max(1, min(SIMILAR_PAGE_MAX, int(request.args.get('limit', 40))))
+        offset = max(0, int(request.args.get('offset', 0)))
+    except (TypeError, ValueError) as e:
+        msg = str(e) if 'must' in str(e) else 'a, b, limit and offset must be numbers'
+        return jsonify({'error': msg}), 400
+    skipped = request.args.get('skipped') == '1'
+    lo, hi = face_similar_people.pair_of(a, b)
+    check = (f"EXISTS ({_SP_CHECK} AND k.verdict = 'unsure')" if skipped
+             else f'NOT EXISTS ({_SP_CHECK})')
+    where = (f'i.pair_lo = ? AND i.pair_hi = ? AND i.kind = ? AND fc.removed_at IS NULL '
+             f'AND {_SP_OPEN} AND {check}')
+    base = ('FROM similar_people_items i JOIN face_detections fd ON fd.id = i.face_id '
+            'JOIN file_contents fc ON fc.id = i.file_id '
+            'LEFT JOIN ai_face_contents afc ON afc.face_detection_id = i.face_id '
+            f'WHERE {where}')
+    args = [lo, hi, kind]
+    conn = catalog_db.get_connection()
+    try:
+        total = conn.execute(f'SELECT COUNT(*) {base}', args).fetchone()[0]
+        rows = conn.execute(
+            f'SELECT {_sp_face_fields()}, i.kind, i.person_a, i.person_b, i.distance_a, '
+            f'       i.distance_b, fd.person_id AS current_person_id '
+            f'{base} ORDER BY (i.distance_b - COALESCE(i.distance_a, 0)) ASC, i.face_id '
+            f'LIMIT ? OFFSET ?', args + [limit, offset]).fetchall()
+        items = [dict(r) for r in rows]
+        files = list({it['file_id'] for it in items})
+        named, events = {}, {}
+        for i in range(0, len(files), 900):
+            chunk = files[i:i + 900]
+            marks = ','.join('?' * len(chunk))
+            for r in conn.execute(
+                    f'SELECT fd.file_id, fd.id, fd.person_id, p.name FROM face_detections fd '
+                    f'JOIN people p ON p.id = fd.person_id WHERE fd.file_id IN ({marks})', chunk):
+                named.setdefault(r['file_id'], []).append((r['id'], r['person_id'], r['name']))
+            try:
+                for r in conn.execute(
+                        f'SELECT ef.file_id, e.id, e.name FROM event_files ef '
+                        f'JOIN events e ON e.id = ef.event_id WHERE ef.file_id IN ({marks})',
+                        chunk):
+                    events.setdefault(r['file_id'], {'id': r['id'], 'name': r['name']})
+            except sqlite3.OperationalError:
+                pass
+        checks = {}
+        if skipped and items:
+            ids = [it['face_id'] for it in items]
+            for r in conn.execute(
+                    f'SELECT face_id, verdict, chosen_person_id, checked_at '
+                    f'FROM face_identity_checks WHERE pair_lo = ? AND pair_hi = ? '
+                    f'AND face_id IN ({",".join("?" * len(ids))})', [lo, hi] + ids):
+                checks[r['face_id']] = dict(r)
+        for it in items:
+            others = [n for (fid, _p, n) in named.get(it['file_id'], []) if fid != it['face_id']]
+            in_photo = {p for (fid, p, _n) in named.get(it['file_id'], []) if fid != it['face_id']}
+            it['a_in_photo'] = it['person_a'] in in_photo
+            it['b_in_photo'] = it['person_b'] in in_photo
+            it['others_in_photo'] = sorted(set(others))
+            it['photo_date'] = (it['master_datetime'] or '')[:10] or None
+            it['event'] = events.get(it['file_id'])
+            it['check'] = checks.get(it['face_id'])
+        return jsonify({'success': True, 'items': items, 'total': total,
+                        'limit': limit, 'offset': offset})
+    finally:
+        conn.close()
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar-people/references', methods=['GET'])
+def similar_people_references(catalog_id):
+    """Up to 8 clear faces of each person in the pair (6.3)."""
+    catalog, catalog_db, _mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return _mode
+    try:
+        a, b = _sp_pair_args(request.args)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'a and b must be two different person ids'}), 400
+    conn = catalog_db.get_connection()
+    try:
+        return jsonify({'success': True, 'a': _sp_reference_faces(conn, a),
+                        'b': _sp_reference_faces(conn, b)})
+    finally:
+        conn.close()
+
+
+def _answer_similar(catalog, catalog_db, face_id, a, b, verdict, person_id, face_was):
+    """
+    One answer (spec 4.3). Returns (status, body, tagged): tagged is True when
+    a human tag was written or changed, so the caller fires face_confirmed.
+    """
+    if verdict not in face_similar_people.VERDICTS:
+        return 400, {'error': 'verdict must be person, neither or unsure'}, False
+    if a == b:
+        return 400, {'error': 'a and b must be two different people'}, False
+    if verdict == 'person' and person_id not in (a, b):
+        return 400, {'error': 'person_id must be one of the pair'}, False
+    conn = catalog_db.get_connection()
+    try:
+        row = conn.execute('SELECT person_id, file_id FROM face_detections WHERE id = ?',
+                           (face_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return 409, {'error': 'This face is gone; reload to see the list.'}, False
+    current = row['person_id']
+    if current != face_was:
+        return 409, {'error': 'This face was changed; reload to see it.'}, False
+
+    user = getattr(g, 'current_user', None)
+    user_id = user['id'] if user else None
+    tagged = False
+    was_profile_of = None
+    if verdict == 'person' and person_id != current:
+        people_model = PeopleModel(catalog_db)
+        person = people_model.get_person_by_id(person_id)
+        if not person:
+            return 404, {'error': 'Person not found'}, False
+        if current is not None:
+            old = people_model.get_person_by_id(current)
+            if old and old.get('profile_photo_file_id') == row['file_id']:
+                was_profile_of = current
+        no_profile = (person.get('profile_photo_path') is None
+                      and person.get('profile_photo_file_id') is None)
+        if not _assign_face_to_person(catalog, catalog_db, FaceDetectionModel(catalog_db),
+                                      face_id, person_id, set_profile_if_missing=no_profile):
+            return 409, {'error': 'This face is gone; reload to see the list.'}, False
+        tagged = True
+    elif verdict == 'neither' and current is not None:
+        _assign_face_to_person(catalog, catalog_db, FaceDetectionModel(catalog_db),
+                               face_id, None)
+
+    conn = catalog_db.get_connection()
+    try:
+        if verdict == 'neither':
+            face_similar_people.reject_both(conn, face_id, a, b)
+        face_similar_people.record_check(
+            conn, face_id, a, b, verdict, chosen=person_id if verdict == 'person' else None,
+            face_was=face_was, user_id=user_id)
+        conn.commit()
+    finally:
+        conn.close()
+    body = {'success': True, 'face_id': face_id, 'verdict': verdict,
+            'person_id': person_id if verdict == 'person' else None}
+    if was_profile_of is not None:
+        body['was_profile_of'] = was_profile_of
+    return 200, body, tagged
+
+
+def _sp_int(value):
+    return None if value is None else int(value)
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar-people/answer', methods=['POST'])
+def similar_people_answer(catalog_id):
+    """Body {face_id, a, b, verdict, person_id?, face_was} (6.4)."""
+    catalog, catalog_db, _mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return _mode
+    data = request.get_json(silent=True) or {}
+    try:
+        face_id, a, b = int(data['face_id']), int(data['a']), int(data['b'])
+        person_id, face_was = _sp_int(data.get('person_id')), _sp_int(data.get('face_was'))
+    except (KeyError, TypeError, ValueError):
+        return jsonify({'error': 'face_id, a and b are required numbers'}), 400
+    status, body, tagged = _answer_similar(catalog, catalog_db, face_id, a, b,
+                                           data.get('verdict'), person_id, face_was)
+    if tagged:
+        _fire_face_confirmed(catalog, 1)
+    return jsonify(body), status
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar-people/answer-bulk', methods=['POST'])
+def similar_people_answer_bulk(catalog_id):
+    """Body {a, b, person_id, faces: [{face_id, face_was}]}: "These are all X" (6.5)."""
+    catalog, catalog_db, _mode = _ai_catalog(catalog_id)
+    if catalog is None:
+        return _mode
+    data = request.get_json(silent=True) or {}
+    faces = data.get('faces')
+    try:
+        a, b, person_id = int(data['a']), int(data['b']), int(data['person_id'])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({'error': 'a, b and person_id are required numbers'}), 400
+    if data.get('verdict', 'person') != 'person':
+        return jsonify({'error': 'Only "person" can be answered in bulk'}), 400
+    if not isinstance(faces, list) or not faces:
+        return jsonify({'error': 'faces is required'}), 400
+    if len(faces) > SIMILAR_BULK_MAX:
+        return jsonify({'error': f'At most {SIMILAR_BULK_MAX} faces at a time'}), 400
+    if a == b or person_id not in (a, b):
+        return jsonify({'error': 'person_id must be one of two different people'}), 400
+    answered, skipped, tagged_n = [], [], 0
+    for f in faces:
+        try:
+            face_id, face_was = int(f['face_id']), _sp_int(f.get('face_was'))
+        except (KeyError, TypeError, ValueError):
+            continue
+        status, body, tagged = _answer_similar(catalog, catalog_db, face_id, a, b,
+                                               'person', person_id, face_was)
+        if status == 200:
+            answered.append(face_id)
+            tagged_n += 1 if tagged else 0
+        elif status == 400:
+            return jsonify(body), 400
+        else:
+            skipped.append({'face_id': face_id, 'reason': body.get('error')})
+    if tagged_n:
+        _fire_face_confirmed(catalog, tagged_n)
+    return jsonify({'success': True, 'answered': answered, 'skipped': skipped})
 
 
 def _cluster_person_suggestions(conn, cluster_ids):
@@ -11216,6 +11972,8 @@ SAVED_SEARCH_WRITE_WAIT = 120
 
 CATALOG_BUSY = ('The catalog is busy - a workflow is writing to it. '
                 'Try again in a minute.')
+FACES_BUSY = ('The catalog is busy - Identify people is being brought up to date '
+              'after a matching run. Try again in a moment.')
 
 
 def _is_locked(exc):
@@ -11226,11 +11984,14 @@ def _is_locked(exc):
 def _catalog_busy(exc):
     """
     A saved-search write that waited out SAVED_SEARCH_WRITE_WAIT behind a
-    workflow: say so, rather than a bare 500 the page can only call "Could not
+    workflow, or a face named, rejected or untagged while the catalog was
+    held: say so, rather than a bare 500 the page can only call "Could not
     save it". Anything else is the 500 it always was.
     """
     if _is_locked(exc) and '/saved-searches' in request.path:
         return jsonify({'error': CATALOG_BUSY, 'code': 'catalog_busy'}), 503
+    if _is_locked(exc) and '/faces' in request.path:
+        return jsonify({'error': FACES_BUSY, 'code': 'catalog_busy'}), 503
     raise exc                    # Flask's own 500 handling, as before
 
 
@@ -11245,7 +12006,284 @@ def _search_conn(catalog_id, timeout=30):
     conn.row_factory = sqlite3.Row
     search_index.ensure_schema(conn)
     saved_searches.ensure_schema(conn)
+    import date_flags                   # search filters on file_contents.date_invalid
+    date_flags.ensure_schema(conn)
     return conn, path, None
+
+
+# ── Reverse image search ─────────────────────────────────────────────────────
+# documentation/specs/reverseImageSearch-spec.md section 8. The work is in
+# image_search.py; these turn its refusals into responses.
+
+def _similar_catalog(catalog_id):
+    """(catalog, error_response). Refuses a catalog with the feature off (409)."""
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog:
+        return None, (jsonify({'error': 'Catalog not found'}), 404)
+    if not catalog.target_directory:
+        return None, (jsonify({'error': 'Catalog target directory not set'}), 400)
+    if not image_search_enabled_for(catalog.target_directory):
+        return None, (jsonify({'error': 'Reverse image search is off for this catalog.',
+                               'code': 'image_search_off'}), 409)
+    return catalog, None
+
+
+def _similar_results(catalog_id, conn, ranked, b):
+    import search
+    rows = [(None, None, fid, None) for fid, _ in ranked]
+    described = {d['file_id']: d for d in search.describe(conn, rows)}
+    out = []
+    for fid, score in ranked:
+        d = described.get(fid)
+        if d is None:
+            continue
+        d['score'] = round(score, 4)
+        d['band'] = image_search.band_for(score, b)
+        d['thumbnail_url'] = _thumb_url(catalog_id, fid)
+        out.append(d)
+    return out
+
+
+def _similar_response(catalog_id, catalog, conn, idx, query_vec, query, kind, min_score,
+                      limit, exclude=(), exact=(), took=None, started=None):
+    t_rank = time.time()
+    ranked = image_search.rank(conn, idx, query_vec, kind, min_score, limit, exclude=exclude)
+    rank_ms = int((time.time() - t_rank) * 1000)
+    b = image_search.bands(min_score)
+    names = {}
+    if exact:
+        names = {r[0]: r[1] for r in conn.execute(
+            f'SELECT id, file_name FROM file_contents WHERE id IN ({_in_clause(list(exact))})',
+            list(exact))}
+    body = {
+        'query': query,
+        'exact': [{'file_id': fid, 'name': names.get(fid),
+                   'thumbnail_url': _thumb_url(catalog_id, fid)} for fid in exact],
+        'results': _similar_results(catalog_id, conn, ranked, b),
+        'bands': b,
+        'coverage': image_search.coverage(conn, catalog.target_directory, idx),
+        'model': idx.model,
+        'took_ms': {**(took or {}), 'rank': rank_ms,
+                    'total': int((time.time() - started) * 1000) if started else rank_ms},
+    }
+    return body
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar', methods=['POST'])
+def similar_by_upload(catalog_id):
+    """
+    Photos and videos that look like an uploaded picture (viewer: it reads and
+    changes nothing). The picture is processed in memory and never written,
+    and the log line has no hash and no picture - only sizes, timings, counts.
+    """
+    started = time.time()
+    catalog, err = _similar_catalog(catalog_id)
+    if err:
+        return err
+    max_bytes = int(image_search.MAX_MB * 1024 * 1024)
+    too_large = (jsonify({'error': f'The picture is larger than {int(image_search.MAX_MB)} MB.',
+                          'code': 'too_large', 'max_mb': int(image_search.MAX_MB)}), 413)
+    # Before reading anything: the gateway allows 100 MB, this allows 25.
+    if request.content_length and request.content_length > max_bytes + 64 * 1024:
+        return too_large
+    f = request.files.get('image')
+    if f is None:
+        return jsonify({'error': 'image file is required', 'code': 'bad_request'}), 400
+    data = f.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        return too_large
+    try:
+        kind, min_score, limit = image_search.parse_options(
+            request.form.get('type'), request.form.get('min_score'), request.form.get('limit'))
+        # The browser shrinks big pictures before sending, so the exact match
+        # needs the ORIGINAL's hash, which it sends alongside.
+        client_sha = (request.form.get('sha256') or '').strip().lower()
+        sha = client_sha if _re_mod.fullmatch(r'[0-9a-f]{64}', client_sha) \
+            else image_search.sha256_hex(data)
+        jpeg, width, height = image_search.prepare_upload(data)
+        idx = image_search.require_index(catalog.target_directory)
+        t_embed = time.time()
+        vec, model = image_search.embed_picture(jpeg)
+        embed_ms = int((time.time() - t_embed) * 1000)
+        image_search.check_model(idx, model)
+        conn = CatalogDatabase(catalog.target_directory).get_connection()
+        try:
+            exact = image_search.exact_matches(conn, sha)
+            body = _similar_response(catalog_id, catalog, conn, idx, vec,
+                                     {'kind': 'upload', 'width': width, 'height': height},
+                                     kind, min_score, limit, exact=exact,
+                                     took={'embed': embed_ms}, started=started)
+        finally:
+            conn.close()
+    except image_search.SearchError as e:
+        return jsonify(e.payload()), e.status
+    print(f'[image-search] catalog {catalog_id}: upload {len(data)} bytes, '
+          f'{len(body["results"])} result(s), {len(body["exact"])} exact, '
+          f'{body["took_ms"]["total"]} ms')
+    return jsonify(body)
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar', methods=['GET'])
+def similar_by_file(catalog_id):
+    """Photos and videos that look like one already in the catalog (?file_id=)."""
+    started = time.time()
+    catalog, err = _similar_catalog(catalog_id)
+    if err:
+        return err
+    try:
+        file_id = int(request.args.get('file_id', ''))
+    except ValueError:
+        return jsonify({'error': 'file_id is required', 'code': 'bad_request'}), 400
+    try:
+        kind, min_score, limit = image_search.parse_options(
+            request.args.get('type'), request.args.get('min_score'), request.args.get('limit'))
+        conn = CatalogDatabase(catalog.target_directory).get_connection()
+        try:
+            primary = _derivative_owner(conn, file_id)
+            row = conn.execute('SELECT id, file_type, file_path, file_name FROM file_contents '
+                               'WHERE id = ? AND removed_at IS NULL', (primary,)).fetchone()
+            if not row:
+                return jsonify({'error': 'Photo not found', 'code': 'not_found'}), 404
+            idx = image_search.require_index(catalog.target_directory)
+            svc = image_search.service_status()
+            if svc.get('reachable'):
+                image_search.check_model(idx, svc.get('model'))
+            took = {'embed': 0}
+            vec = idx.vector_of(primary)
+            if vec is None:
+                # Not indexed yet, or just edited: measure its display copy now.
+                vec = _embed_catalog_file(catalog, conn, row, took)
+                image_search.check_model(idx, took.pop('model', None))
+            body = _similar_response(
+                catalog_id, catalog, conn, idx, vec,
+                {'kind': 'file', 'file_id': primary, 'name': row['file_name'],
+                 'type': 'Video' if (row['file_type'] or '').lower() in image_search.VIDEO_TYPES
+                 else 'Photo',
+                 'thumbnail_url': _thumb_url(catalog_id, primary)},
+                kind, min_score, limit, exclude={primary, file_id}, took=took, started=started)
+        finally:
+            conn.close()
+    except image_search.SearchError as e:
+        return jsonify(e.payload()), e.status
+    return jsonify(body)
+
+
+def _embed_catalog_file(catalog, conn, row, took):
+    """The vector of a catalog file with none stored, made on the spot."""
+    from workflows import ai_index_images as indexer
+    path, source, is_original = indexer.picture_for(
+        conn, row['id'], row['file_type'], row['file_path'], catalog.target_directory,
+        _original_root(catalog))
+    if path is None:
+        raise image_search.SearchError(
+            409, 'not_indexed', 'This photo has no picture to compare yet '
+            '(a RAW with no preview, or a video with no poster).', indexed=0)
+    try:
+        orientation = 1
+        if is_original:
+            from workflows.lib.orientation import user_orientation
+            orientation = user_orientation(conn, row['id'])
+        jpeg = indexer.load_picture(path, is_original, orientation)
+    except Exception:
+        raise image_search.SearchError(400, 'unreadable_image', 'This photo could not be read.')
+    t = time.time()
+    vec, model = image_search.embed_picture(jpeg)
+    took['embed'] = int((time.time() - t) * 1000)
+    took['model'] = model
+    return vec
+
+
+def _image_index_workflow_status(catalog):
+    """The latest run of Index Photos for Image Search, or {registered: False}."""
+    db = CatalogDatabase(catalog.target_directory)
+    wf = next((w for w in WorkflowModel(db).get_all()
+               if os.path.basename(w.get('python_script') or '') == 'ai_index_images.py'), None)
+    if not wf:
+        return {'registered': False, 'running': False}
+    conn = db.get_connection()
+    try:
+        r = conn.execute('SELECT id, status, processed_files, total_files, started_at, '
+                         'completed_at, error_message FROM workflow_executions '
+                         'WHERE workflow_id = ? ORDER BY id DESC LIMIT 1', (wf['id'],)).fetchone()
+        queued = False
+        try:
+            queued = conn.execute("SELECT 1 FROM workflow_queue WHERE workflow_id = ? AND "
+                                  "status = 'queued' LIMIT 1",
+                                  (wf['id'],)).fetchone() is not None
+        except sqlite3.Error:
+            pass
+    finally:
+        conn.close()
+    out = {'registered': True, 'workflow_id': wf['id'], 'running': False, 'queued': queued}
+    if r:
+        out.update({'execution_id': r['id'], 'status': r['status'],
+                    'running': r['status'] == 'running',
+                    'processed': r['processed_files'] or 0, 'total': r['total_files'] or 0,
+                    'started_at': r['started_at'], 'completed_at': r['completed_at'],
+                    'error': r['error_message'] if r['status'] == 'failed' else None})
+    return out
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar/status', methods=['GET'])
+def similar_status(catalog_id):
+    """What the page needs before anyone uploads. Answers even when the feature is off."""
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog:
+        return jsonify({'error': 'Catalog not found'}), 404
+    if not catalog.target_directory:
+        return jsonify({'error': 'Catalog target directory not set'}), 400
+    enabled = image_search_enabled_for(catalog.target_directory)
+    out = {'enabled': enabled}
+    if not enabled:
+        return jsonify(out)
+    out['service'] = image_search.service_status()
+    stats = {'model': None, 'count': 0, 'failures': 0}
+    ic = image_index.connect(catalog.target_directory)
+    if ic is not None:
+        try:
+            stats = image_index.stats(ic)
+        finally:
+            ic.close()
+    conn = CatalogDatabase(catalog.target_directory).get_connection()
+    try:
+        cov = image_search.coverage(conn, catalog.target_directory)
+    finally:
+        conn.close()
+    out['index'] = {'model': stats['model'], 'indexed': stats['count'],
+                    'indexable': cov['indexable'], 'complete': cov['complete'],
+                    'failures': stats['failures'],
+                    'loaded': image_search.is_loaded(catalog.target_directory)}
+    out['workflow'] = _image_index_workflow_status(catalog)
+    out['bands'] = image_search.bands()
+    return jsonify(out)
+
+
+@app.route('/api/catalogs/<int:catalog_id>/similar/index', methods=['DELETE'])
+def delete_similar_index(catalog_id):
+    """
+    Delete the catalog's embeddings.db (owner; the catalog form's Delete the
+    index). The next index run rebuilds it - with the model the service runs
+    now, which is how a model change is done. Refused while the index workflow
+    is running, which holds the file open.
+    """
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog:
+        return jsonify({'error': 'Catalog not found'}), 404
+    if not catalog.target_directory:
+        return jsonify({'error': 'Catalog target directory not set'}), 400
+    if _image_index_workflow_status(catalog).get('running'):
+        return jsonify({'error': 'The index is being built right now. Stop "Index Photos '
+                                 'for Image Search" first.', 'code': 'busy'}), 409
+    base = image_index.path_for(catalog.target_directory)
+    deleted = False
+    for suffix in ('', '-wal', '-shm'):
+        try:
+            os.remove(base + suffix)
+            deleted = deleted or suffix == ''
+        except FileNotFoundError:
+            pass
+    image_search.forget(catalog.target_directory)
+    return jsonify({'deleted': deleted})
 
 
 @app.route('/api/catalogs/<int:catalog_id>/search', methods=['GET'])
@@ -11433,6 +12471,55 @@ def delete_saved_search(catalog_id, sid):
     finally:
         conn.close()
     return jsonify({'deleted': sid})
+
+
+@app.route('/api/catalogs/<int:catalog_id>/saved-searches/<int:sid>/album', methods=['POST'])
+def saved_search_to_album(catalog_id, sid):
+    """
+    Operations > Make an album: the saved search becomes a regular album and
+    leaves the saved searches (saved_searches.to_album). Body, both optional:
+    {name, description} - the saved search's own name and note otherwise.
+
+    The album and the removal are one transaction. The album folder is built
+    after the commit, as for an album made from a template; a failure there is
+    reported, not rolled back.
+    """
+    import saved_searches
+    catalog, catalog_db = _get_catalog_db_or_404(catalog_id)   # ensures the album tables
+    if not catalog:
+        return jsonify({'error': 'Catalog not found'}), 404
+    data = request.get_json(silent=True) or {}
+    name = data.get('name')
+    if name is not None and not str(name).strip():
+        return jsonify({'error': 'name is required'}), 400
+
+    conn, _, err = _search_conn(catalog_id, timeout=SAVED_SEARCH_WRITE_WAIT)
+    if err:
+        return err
+    try:
+        album_id, summary = saved_searches.to_album(
+            conn, sid, name=name, description=data.get('description'))
+    except LookupError:
+        return jsonify({'error': 'Saved search not found'}), 404
+    except saved_searches.NothingToAlbumError as exc:
+        return jsonify({'error': str(exc)}), 422
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    finally:
+        conn.close()
+
+    deploy_error = None
+    try:
+        _deploy_album(catalog, catalog_db, album_id)
+    except Exception as exc:
+        deploy_error = str(exc)
+        app.logger.warning('deploy_album failed after saved search %s became an album: %s', sid, exc)
+
+    return jsonify({
+        'album': _album_payload(catalog_id, catalog_db, album_id),
+        'summary': summary,
+        'deploy_error': deploy_error,
+    }), 201
 
 
 @app.route('/api/catalogs/<int:catalog_id>/saved-searches/<int:sid>/files', methods=['GET'])
@@ -12409,11 +13496,13 @@ def get_locations_map(catalog_id):
                    SUM(files)          AS files,
                    SUM(confirmed)      AS verified,
                    MIN(name)           AS name,
-                   GROUP_CONCAT(id)    AS ids
+                   GROUP_CONCAT(id)    AS ids,
+                   ROUND(latitude, ?)  AS cell_lat,
+                   ROUND(longitude, ?) AS cell_lng
               FROM loc
              GROUP BY ROUND(latitude, ?), ROUND(longitude, ?)
              ORDER BY events DESC, locations DESC
-        """, params + [places, places])
+        """, params + [places, places, places, places])
         for r in cur.fetchall():
             ids = [int(x) for x in (r['ids'] or '').split(',') if x]
             groups.append({
@@ -12428,6 +13517,9 @@ def get_locations_map(catalog_id):
                 # otherwise.
                 'name': r['name'] if r['locations'] == 1 else None,
                 'ids': ids[:MAP_IDS_PER_GROUP],
+                # The grid cell the group IS, for asking which events are in
+                # it (locations/map/events): `ids` is cut at 50, the cell is not.
+                'cell': [r['cell_lat'], r['cell_lng']],
             })
             totals['locations'] += r['locations']
             totals['events'] += r['events'] or 0
@@ -12467,6 +13559,111 @@ def get_locations_map(catalog_id):
         # The totals OF WHAT WAS RETURNED, so they match the markers on screen
         # and so a test can assert the groups sum to them.
         'total': totals,
+    })
+
+
+MAP_EVENTS_PAGE_MAX = 100
+
+
+def _map_year_filter(year_from, year_to):
+    """The same year predicate the map puts on its file_contents JOIN."""
+    sql, params = '', []
+    if year_from is not None:
+        sql += ' AND CAST(SUBSTR(fc.master_datetime, 1, 4) AS INTEGER) >= ?'
+        params.append(year_from)
+    if year_to is not None:
+        sql += ' AND CAST(SUBSTR(fc.master_datetime, 1, 4) AS INTEGER) <= ?'
+        params.append(year_to)
+    return sql, params
+
+
+@app.route('/api/catalogs/<int:catalog_id>/locations/map/events', methods=['GET'])
+def get_locations_map_events(catalog_id):
+    """
+    The events behind one map marker, a page at a time, newest first.
+
+    A marker that groups several locations has no popup, and zooming in is not
+    always enough to separate them - two places 50 m apart stay one marker at
+    the closest zoom - so without this its events could not be reached at all.
+
+    The marker is named by its grid cell: `lat`, `lng` (the group's `cell`) and
+    `round_to` (the map response's), plus the same `from`/`to` as the map, so
+    the list matches the marker that was clicked. Events come through the files,
+    as the map's counts do. An event with photos at two of the group's places
+    is listed once, so `total` can be less than the marker's count, which adds
+    up per location.
+    """
+    catalog, catalog_db = _get_catalog_db_or_404(catalog_id)
+    if not catalog:
+        return jsonify({'error': 'Catalog not found'}), 404
+    lat = request.args.get('lat', type=float)
+    lng = request.args.get('lng', type=float)
+    places = request.args.get('round_to', type=int)
+    if lat is None or lng is None or places is None or not 0 <= places <= MAP_ROUNDING_MAX:
+        return jsonify({'error': 'lat, lng and round_to (0-3) are required'}), 400
+    limit = max(1, min(request.args.get('limit', 20, type=int), MAP_EVENTS_PAGE_MAX))
+    offset = max(0, request.args.get('offset', 0, type=int))
+    years_sql, years_params = _map_year_filter(request.args.get('from', type=int),
+                                               request.args.get('to', type=int))
+
+    # ROUND() of the same column with the same places gives back the same double
+    # the map sent out; the tolerance only absorbs a JSON round trip.
+    cell = f"""
+        WITH loc AS (
+            SELECT id, name FROM locations
+             WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+               AND ABS(ROUND(latitude, ?) - ?) < 1e-9
+               AND ABS(ROUND(longitude, ?) - ?) < 1e-9
+        ),
+        ev AS (
+            SELECT ef.event_id, fl.location_id, fc.id AS file_id
+              FROM loc
+              JOIN file_locations fl ON fl.location_id = loc.id
+              JOIN file_contents fc ON fc.id = fl.file_id
+                                   AND fc.removed_at IS NULL{years_sql}
+              JOIN event_files ef ON ef.file_id = fc.id
+        )"""
+    cell_params = [places, lat, places, lng] + years_params
+
+    conn = catalog_db.get_connection()
+    try:
+        cur = conn.cursor()
+        total = cur.execute(cell + ' SELECT COUNT(DISTINCT event_id) FROM ev',
+                            cell_params).fetchone()[0]
+        rows = cur.execute(cell + """
+            SELECT e.id, e.name, e.start_time, e.end_time, e.cover_file_id,
+                   COUNT(DISTINCT ev.file_id) AS files_here,
+                   GROUP_CONCAT(DISTINCT loc.id) AS places
+              FROM ev
+              JOIN events e ON e.id = ev.event_id
+              JOIN loc ON loc.id = ev.location_id
+             GROUP BY e.id
+             ORDER BY e.start_time DESC, e.id DESC
+             LIMIT ? OFFSET ?
+        """, cell_params + [limit, offset]).fetchall()
+        locations = cur.execute(cell + ' SELECT id, name FROM loc ORDER BY name, id',
+                                cell_params).fetchall()
+    except sqlite3.Error as exc:
+        _logging.getLogger(__name__).warning('location map events query failed: %s', exc)
+        total, rows, locations = 0, [], []
+    finally:
+        conn.close()
+
+    names = {r[0]: r[1] for r in locations}
+    return jsonify({
+        'events': [{
+            'id': r[0], 'name': r[1], 'start_time': r[2], 'end_time': r[3],
+            'cover_file_id': r[4],
+            # Photos of this event taken at this marker's places, not the
+            # event's whole size.
+            'files_here': r[5],
+            'places': sorted(names.get(int(x)) or 'Unnamed location'
+                             for x in (r[6] or '').split(',') if x),
+        } for r in rows],
+        'locations': [{'id': r[0], 'name': r[1]} for r in locations[:50]],
+        'total': total,
+        'limit': limit,
+        'offset': offset,
     })
 
 
@@ -12872,7 +14069,7 @@ def get_location_photos(catalog_id, location_id):
     conn = catalog_db.get_connection()
     cursor = conn.cursor()
 
-    image_types = "'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp', '.heic', '.heif', '.raw', '.cr2', '.cr3', '.nef', '.arw', '.dng'"
+    image_types = _PHOTO_TYPES_SQL[1:-1]
 
     # The filters apply to both halves of the union, so they are built once and
     # the parameters are supplied twice.
@@ -13514,6 +14711,8 @@ def _deploy_album(catalog, catalog_db, album_id: int) -> dict:
                 fc.id           AS file_id,
                 fc.file_name,
                 fc.master_datetime,
+                fc.duration_seconds,
+                fc.date_invalid,
                 ed.creation_date
             FROM album_sections s
             -- LEFT, not INNER. An inner join drops a section with no photos
@@ -13832,8 +15031,12 @@ def _deploy_album(catalog, catalog_db, album_id: int) -> dict:
         # alt_path: relative to target_directory, pointing at the symlink
         best_link = file_link_map.get(fid)
         rel_alt_path = best_link if best_link else None
-        # datetime: prefer EXIF creation_date, fall back to master_datetime
-        dt_raw = row['creation_date'] or row['master_datetime']
+        # datetime: prefer EXIF creation_date, fall back to master_datetime.
+        # None when a person marked the date wrong (date_flags.py): the gallery
+        # and the player API then treat it as undated - shown, but sorted last
+        # and never captioned with a date known to be false.
+        _date_wrong = bool(row['date_invalid'])
+        dt_raw = None if _date_wrong else (row['creation_date'] or row['master_datetime'])
         _w, _h = file_dims_map.get(fid, (None, None))
         # A video's alt_path is its poster frame; media_type is what tells the
         # gallery that. Both keys are additive - an older build reads alt_path
@@ -13853,6 +15056,10 @@ def _deploy_album(catalog, catalog_db, album_id: int) -> dict:
             # Explicit as well as being alt_path, so the gallery never has to
             # infer that one field means two things.
             'poster_path': rel_alt_path if _is_video else None,
+            # Seconds, on videos only, so a slideshow can plan around a clip
+            # before loading it (player-api-spec.md section 9, P2). Null when the
+            # import could not read it; additive, like every field above.
+            **({'duration_seconds': row['duration_seconds']} if _is_video else {}),
             # Present so the gallery never asks a server for them. Null only
             # when the file could not be measured at all, and the gallery falls
             # back to a placeholder ratio for that one photo.
@@ -13869,6 +15076,8 @@ def _deploy_album(catalog, catalog_db, album_id: int) -> dict:
             # would render it distorted (spec 4.6, 4.11).
             **({'thumbnails': file_thumbs_map[fid]} if fid in file_thumbs_map else {}),
             'datetime': _convert_dt(dt_raw),
+            # Additive: only on a photo whose date was marked wrong.
+            **({'date_invalid': True} if _date_wrong else {}),
             'tags': tags_map.get(fid, []),
             'people': people_map.get(fid, []),
             'location': location_map.get(fid),
@@ -14355,25 +15564,15 @@ def update_album(catalog_id, album_id):
     return jsonify(updated)
 
 
-@app.route('/api/catalogs/<int:catalog_id>/albums/<int:album_id>', methods=['DELETE'])
-def delete_album(catalog_id, album_id):
+def _delete_album_everywhere(catalog, catalog_db, album_id):
+    """
+    Delete an album and everything that hangs off it: its sections and their
+    photo lists, filters, categories, wormhole transfers and its deployed
+    folder. The caller has already refused an album a deployment publishes.
+    Shared by DELETE /albums/<id> and a catalog move that empties the album
+    (catalog-transfer-spec.md section 8.2).
+    """
     import shutil as _shutil
-    catalog, catalog_db = _get_catalog_db_or_404(catalog_id)
-    if not catalog:
-        return jsonify({'error': 'Catalog not found'}), 404
-
-    # Refused while a deployment publishes it, and the message names them - the
-    # same rule deleting a storage route in use already follows. Letting it
-    # through and rendering the album as "missing" would break a link someone
-    # has already shared, silently and days later
-    # (albums-enhancement-spec.md section 6.3).
-    used_by = _deployments_using_album(catalog_db, album_id)
-    if used_by:
-        return jsonify({'error': f'This album is published by: '
-                                 f'{", ".join(used_by)}. Remove it from '
-                                 f'{"those deployments" if len(used_by) > 1 else "that deployment"} '
-                                 f'first.'}), 409
-
     conn = catalog_db.get_connection()
     # Written out rather than left to ON DELETE CASCADE: this application never
     # enables PRAGMA foreign_keys, so every cascade in the album schema is inert
@@ -14424,6 +15623,27 @@ def delete_album(catalog_id, album_id):
     except Exception as _e:
         import logging as _logging
         _logging.getLogger(__name__).warning("deploy_album: rmtree failed on delete: %s", _e)
+
+
+@app.route('/api/catalogs/<int:catalog_id>/albums/<int:album_id>', methods=['DELETE'])
+def delete_album(catalog_id, album_id):
+    catalog, catalog_db = _get_catalog_db_or_404(catalog_id)
+    if not catalog:
+        return jsonify({'error': 'Catalog not found'}), 404
+
+    # Refused while a deployment publishes it, and the message names them - the
+    # same rule deleting a storage route in use already follows. Letting it
+    # through and rendering the album as "missing" would break a link someone
+    # has already shared, silently and days later
+    # (albums-enhancement-spec.md section 6.3).
+    used_by = _deployments_using_album(catalog_db, album_id)
+    if used_by:
+        return jsonify({'error': f'This album is published by: '
+                                 f'{", ".join(used_by)}. Remove it from '
+                                 f'{"those deployments" if len(used_by) > 1 else "that deployment"} '
+                                 f'first.'}), 409
+
+    _delete_album_everywhere(catalog, catalog_db, album_id)
     return jsonify({'message': 'Album deleted'})
 
 
@@ -14706,6 +15926,21 @@ def _write_auth_file(catalog, slug, password_hash):
     Not in deployment.json, which is served to unauthenticated browsers. The
     leading dot plus the asset route's explicit dotfile refusal are two
     independent reasons this file cannot be fetched; mode 0600 is the third.
+
+    The EPOCH (player-api-spec.md section 9, P3) is what the gallery signs every
+    session with, so moving it signs out everyone who signed in under the old
+    password - in a browser and in every app. Called on every publish and
+    refresh, so it moves only when the hash does:
+
+      same hash as the file      epoch kept (absent stays absent = 0), file untouched
+      a different hash           a new epoch
+      no file before             a new epoch; there were no sessions to keep,
+                                 since a public deployment issues none
+
+    A new epoch is RANDOM (48 bits), never a counter or a clock: unlocking
+    deletes this file and its epoch with it, so a deployment locked again must
+    not land on an epoch it had before, whose old sessions would then be valid
+    again. The gallery only ever compares epochs for equality.
     """
     path = _auth_file_path(catalog, slug)
     if not password_hash:
@@ -14715,11 +15950,31 @@ def _write_auth_file(catalog, slug, password_hash):
             pass
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    previous = None
+    try:
+        with open(path, encoding='utf-8') as fh:
+            previous = _json.load(fh)
+    except (OSError, ValueError):
+        previous = None
+    prev_epoch = previous.get('epoch') if isinstance(previous, dict) else None
+    if not isinstance(prev_epoch, int) or prev_epoch < 0:
+        prev_epoch = 0
+    if isinstance(previous, dict) and previous.get('password_hash') == password_hash:
+        # Unchanged: leave the file as it is, so a refresh neither signs anyone
+        # out nor gives rsync a changed file to send.
+        os.chmod(path, 0o600)
+        return
+    import secrets as _secrets
+    epoch = prev_epoch
+    while epoch in (0, prev_epoch):
+        epoch = _secrets.randbelow(2 ** 48) + 1
+
     # Opened with the mode set at creation rather than chmod-ed afterwards:
     # between the two there is a window where the hash is world-readable.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-        _json.dump({'password_hash': password_hash,
+        _json.dump({'password_hash': password_hash, 'epoch': epoch,
                     'updated_at': _datetime.utcnow().isoformat()}, fh)
     os.chmod(path, 0o600)
 
@@ -15308,6 +16563,340 @@ def _interrupt_publish_runs():
                 print(f'[publish] {n} run(s) in {catalog.name} cut off by the restart')
         except Exception as exc:
             print(f'[publish] could not mark interrupted runs in {catalog.name}: {exc}')
+
+
+# ─── Catalog transfers and Compare ───────────────────────────────────────────
+# documentation/specs/catalog-transfer-spec.md. catalog_transfers.py owns the
+# rows (in this application's database), catalog_transfer_runner.py the work,
+# catalog_compare.py step 2. Every route needs OWNER on the catalog in the URL
+# (auth._OWNER_RULE_FRAGMENTS) AND on the other catalog, checked here.
+
+def _user_owns_catalog(user_id, catalog_id):
+    """Owner of this catalog? Always True with authentication off."""
+    if not auth.enabled_for(app):
+        return True
+    if user_id is None:
+        return False
+    conn = db.get_connection()
+    try:
+        return auth.role_for(conn, user_id, catalog_id) == 'owner'
+    finally:
+        conn.close()
+
+
+def _require_owner_of(catalog_id):
+    """
+    The OTHER catalog of a transfer or compare: (catalog, None) when the current
+    user owns it, else (None, 403) - the same 403 whether it does not exist or
+    is someone else's, so these routes cannot be used to discover catalogs
+    (_enforce_catalog_role checks only the catalog in the URL).
+    """
+    try:
+        catalog_id = int(catalog_id)
+    except (TypeError, ValueError):
+        return None, auth.forbidden('owner access required for this catalog')
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog or not _user_owns_catalog(_current_user_id(), catalog_id):
+        return None, auth.forbidden('owner access required for this catalog')
+    return catalog, None
+
+
+def _clean_conflict(catalog):
+    """
+    The name of a running workflow in this catalog that writes what a move's
+    cleaning writes, or None (catalog-transfer-spec.md section 8.6). A workflow
+    with an unknown write set is assumed to write everything.
+    """
+    try:
+        conn = CatalogDatabase(catalog.target_directory).get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT w.name, w.python_script FROM workflow_executions e "
+                "JOIN workflows w ON w.id = e.workflow_id "
+                "WHERE e.status = 'running' AND e.started_at >= ?",
+                (_SERVER_START_TIME,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    for r in rows:
+        writes = workflow_scheduler.write_set(r['python_script'])
+        if writes is None or writes & catalog_transfer_runner.CLEAN_TABLES:
+            return r['name'] or os.path.basename(r['python_script'] or '')
+    return None
+
+
+def _queue_catalog_transfer_import(catalog, transfer_id):
+    """A catalog transfer was published into transfers/: queue Import transfers now."""
+    try:
+        catalog = Catalog.get_by_id(catalog.id) or catalog
+        workflow = _ensure_transfers_import_workflow(catalog)
+        if not workflow:
+            return
+        catalog_db = CatalogDatabase(catalog.target_directory)
+        queue_id, created = workflow_scheduler.enqueue(
+            catalog_db.db_path, workflow, trigger_source='catalog_transfer',
+            trigger_detail={'catalog_transfer_id': transfer_id})
+        print(f'[catalog-transfer] {transfer_id} published -> "{workflow["name"]}" '
+              f'{"queued" if created else "already queued"} (queue {queue_id})')
+        _emit_queue(catalog)
+        if _scheduler:
+            _scheduler.kick()
+    except Exception as exc:
+        print(f'[catalog-transfer] could not queue the import for transfer {transfer_id}: {exc}')
+
+
+def _resume_catalog_transfers_after_restart():
+    try:
+        catalog_transfers.interrupted_compares(db.db_path)
+        catalog_transfer_runner.resume_all()
+    except Exception as exc:
+        print(f'[catalog-transfer] could not resume transfers: {exc}')
+
+
+def _transfer_refusal(exc):
+    body = {'error': exc.message, 'code': exc.code}
+    if exc.details:
+        body['details'] = exc.details
+    return jsonify(body), exc.status
+
+
+def _transfer_request(catalog_id, album_id, target_id, mode):
+    source = Catalog.get_by_id(catalog_id)
+    if not source:
+        return None, None, (jsonify({'error': 'Catalog not found'}), 404)
+    target, err = _require_owner_of(target_id)
+    if err:
+        return None, None, err
+    if mode not in ('copy', 'move'):
+        return None, None, (jsonify({'error': "mode must be 'copy' or 'move'"}), 400)
+    return source, target, None
+
+
+@app.route('/api/catalogs/<int:catalog_id>/transfer-targets', methods=['GET'])
+def list_transfer_targets(catalog_id):
+    """The catalogs this user may send to - those they own - minus this one."""
+    out = []
+    for c in Catalog.get_all():
+        if c.id != catalog_id and c.target_directory and \
+                _user_owns_catalog(_current_user_id(), c.id):
+            out.append({'id': c.id, 'name': c.name})
+    return jsonify(sorted(out, key=lambda c: c['name'].lower()))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/albums/<int:album_id>/send-to-catalog/preview',
+           methods=['GET'])
+def preview_send_to_catalog(catalog_id, album_id):
+    source, target, err = _transfer_request(catalog_id, album_id,
+                                            request.args.get('target_catalog_id'),
+                                            request.args.get('mode', 'copy'))
+    if err:
+        return err
+    try:
+        return jsonify(catalog_transfer_runner.preview(
+            source, target, album_id, request.args.get('mode', 'copy'),
+            confirm_published=request.args.get('confirm_published') in ('1', 'true')))
+    except catalog_transfer_runner.Refused as exc:
+        return _transfer_refusal(exc)
+
+
+@app.route('/api/catalogs/<int:catalog_id>/albums/<int:album_id>/send-to-catalog',
+           methods=['POST'])
+def send_to_catalog(catalog_id, album_id):
+    data = request.get_json(silent=True) or {}
+    mode = data.get('mode', 'copy')
+    source, target, err = _transfer_request(catalog_id, album_id,
+                                            data.get('target_catalog_id'), mode)
+    if err:
+        return err
+    confirm = bool(data.get('confirm_published'))
+    try:
+        # Every refusal is answered now, before a row exists (spec 6.1).
+        catalog_transfer_runner.preview(source, target, album_id, mode,
+                                        confirm_published=confirm)
+    except catalog_transfer_runner.Refused as exc:
+        return _transfer_refusal(exc)
+    conn = CatalogDatabase(source.target_directory).get_connection()
+    try:
+        album = dict(conn.execute('SELECT id, name FROM albums WHERE id = ?',
+                                  (album_id,)).fetchone())
+    finally:
+        conn.close()
+    tid = catalog_transfers.create(db.db_path, source=source, target=target, album=album,
+                                   mode=mode, user_id=_current_user_id(),
+                                   confirm_published=confirm)
+    catalog_transfer_runner.start(tid)
+    return jsonify(catalog_transfers.payload(catalog_transfers.get(db.db_path, tid))), 202
+
+
+def _transfer_visible(t):
+    """Full when the user owns both catalogs, restricted when only one (spec 11)."""
+    me = _current_user_id()
+    return (_user_owns_catalog(me, t['source_catalog_id'])
+            and _user_owns_catalog(me, t['target_catalog_id']))
+
+
+def _catalog_transfer_or_404(catalog_id, transfer_id):
+    t = catalog_transfers.get(db.db_path, transfer_id)
+    if not t or catalog_id not in (t['source_catalog_id'], t['target_catalog_id']):
+        return None, (jsonify({'error': 'Transfer not found'}), 404)
+    return t, None
+
+
+@app.route('/api/catalogs/<int:catalog_id>/catalog-transfers', methods=['GET'])
+def list_catalog_transfers(catalog_id):
+    direction = request.args.get('direction', 'all')
+    if direction not in ('in', 'out', 'all'):
+        direction = 'all'
+    try:
+        limit = max(1, min(200, int(request.args.get('limit', 50))))
+    except ValueError:
+        limit = 50
+    rows = catalog_transfers.list_for_catalog(db.db_path, catalog_id, direction, limit)
+    return jsonify({'transfers': [catalog_transfers.payload(t, full=_transfer_visible(t))
+                                  for t in rows]})
+
+
+@app.route('/api/catalogs/<int:catalog_id>/catalog-transfers/<int:transfer_id>',
+           methods=['GET'])
+def get_catalog_transfer(catalog_id, transfer_id):
+    t, err = _catalog_transfer_or_404(catalog_id, transfer_id)
+    if err:
+        return err
+    if not _transfer_visible(t):
+        return jsonify(catalog_transfers.payload(t, full=False))
+    out = catalog_transfers.payload(t)
+    out['problems'] = catalog_transfers.problem_files(db.db_path, transfer_id)
+    return jsonify(out)
+
+
+@app.route('/api/catalogs/<int:catalog_id>/catalog-transfers/<int:transfer_id>/cancel',
+           methods=['POST'])
+def cancel_catalog_transfer(catalog_id, transfer_id):
+    """
+    Before publishing: cancelled, nothing changed. After it, a move can only be
+    stopped before its cleaning; a copy has nothing left to stop (spec 10.3).
+    """
+    t, err = _catalog_transfer_or_404(catalog_id, transfer_id)
+    if err:
+        return err
+    if not _transfer_visible(t):
+        return auth.forbidden('owner access required for this catalog')
+    if t['status'] in catalog_transfers.CANCELLABLE:
+        catalog_transfers.update(db.db_path, transfer_id, cancel_requested=1)
+        if not catalog_transfer_runner.is_running(transfer_id):
+            catalog_transfer_runner.Runner(transfer_id).cancelled()
+        else:
+            catalog_transfer_runner.start(transfer_id)          # wakes it
+        return jsonify({'ok': True, 'action': 'cancel'})
+    if t['mode'] == 'move' and t['status'] in catalog_transfers.STOPPABLE_BEFORE_CLEAN + ('cleaning',):
+        catalog_transfers.update(db.db_path, transfer_id, stop_before_clean=1)
+        catalog_transfer_runner.start(transfer_id)
+        return jsonify({'ok': True, 'action': 'stop_before_clean'})
+    return jsonify({'error': 'This transfer can no longer be cancelled.'}), 409
+
+
+@app.route('/api/catalogs/<int:catalog_id>/catalog-transfers/<int:transfer_id>/retry',
+           methods=['POST'])
+def retry_catalog_transfer(catalog_id, transfer_id):
+    t, err = _catalog_transfer_or_404(catalog_id, transfer_id)
+    if err:
+        return err
+    if not _transfer_visible(t):
+        return auth.forbidden('owner access required for this catalog')
+    if t['status'] not in catalog_transfers.FINAL:
+        return jsonify({'error': 'This transfer is still running.'}), 409
+    return jsonify(catalog_transfer_runner.retry(transfer_id))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/moved-assets', methods=['GET'])
+def list_moved_assets(catalog_id):
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog or not catalog.target_directory:
+        return jsonify({'error': 'Catalog not found'}), 404
+    try:
+        limit = max(1, min(200, int(request.args.get('limit', 50))))
+        offset = max(0, int(request.args.get('offset', 0)))
+    except ValueError:
+        limit, offset = 50, 0
+    conn = CatalogDatabase(catalog.target_directory).get_connection()
+    try:
+        rows, total = moved_assets.list_rows(conn, request.args.get('q') or None, limit, offset)
+    finally:
+        conn.close()
+    return jsonify({'moved': rows, 'total': total})
+
+
+@app.route('/api/catalogs/<int:catalog_id>/moved-assets/<int:row_id>', methods=['DELETE'])
+def delete_moved_asset(catalog_id, row_id):
+    """Forget a moved file: the next import may take it again (spec 8.5)."""
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog or not catalog.target_directory:
+        return jsonify({'error': 'Catalog not found'}), 404
+    conn = CatalogDatabase(catalog.target_directory).get_connection()
+    try:
+        found = moved_assets.delete(conn, row_id)
+        conn.commit()
+    finally:
+        conn.close()
+    if not found:
+        return jsonify({'error': 'Not found'}), 404
+    return jsonify({'ok': True})
+
+
+# ── Compare (spec section 12) ─────────────────────────────────────────────────
+
+def _compare_request(catalog_id, other_id):
+    catalog = Catalog.get_by_id(catalog_id)
+    if not catalog or not catalog.target_directory:
+        return None, None, (jsonify({'error': 'Catalog not found'}), 404)
+    other, err = _require_owner_of(other_id)
+    if err:
+        return None, None, err
+    if other.id == catalog.id:
+        return None, None, (jsonify({'error': 'Choose another catalog.'}), 400)
+    if not other.target_directory:
+        return None, None, (jsonify({'error': 'That catalog has no directory.'}), 400)
+    return catalog, other, None
+
+
+@app.route('/api/catalogs/<int:catalog_id>/compare/preview', methods=['GET'])
+def preview_compare(catalog_id):
+    catalog, other, err = _compare_request(catalog_id, request.args.get('other_catalog_id'))
+    if err:
+        return err
+    return jsonify(catalog_compare.preview(catalog, other))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/compare', methods=['POST'])
+def start_compare(catalog_id):
+    data = request.get_json(silent=True) or {}
+    catalog, other, err = _compare_request(catalog_id, data.get('other_catalog_id'))
+    if err:
+        return err
+    albums = data.get('albums')
+    if albums is not None and (not isinstance(albums, list)
+                               or not all(a in catalog_compare.BUCKETS for a in albums)):
+        return jsonify({'error': f'albums must be a list of {", ".join(catalog_compare.BUCKETS)}'}), 400
+    near = bool(data.get('near_duplicates'))
+    if near:
+        possible, reason = catalog_compare.near_duplicates_possible(catalog, other)
+        if not possible:
+            return jsonify({'error': reason, 'code': 'no_index'}), 409
+    cid = catalog_transfers.create_compare(db.db_path, catalog, other, _current_user_id(),
+                                           near, albums)
+    catalog_compare.start(cid)
+    return jsonify(catalog_transfers.get_compare(db.db_path, cid)), 202
+
+
+@app.route('/api/catalogs/<int:catalog_id>/compare/<int:compare_id>', methods=['GET'])
+def get_compare(catalog_id, compare_id):
+    job = catalog_transfers.get_compare(db.db_path, compare_id)
+    if not job or job['catalog_id'] != catalog_id:
+        return jsonify({'error': 'Not found'}), 404
+    if not _user_owns_catalog(_current_user_id(), job['other_catalog_id']):
+        return auth.forbidden('owner access required for this catalog')
+    return jsonify(job)
 
 
 # Here, after the function: module code runs top to bottom (test_module_ordering).
@@ -17173,6 +18762,14 @@ def _scheduler_on_finished(catalog, item):
         _emit_queue(catalog)
     except Exception:
         pass
+    # An "Import transfers" run may have taken uploads (upload-spec.md section 9).
+    if item.get('trigger_source') in ('upload_completed', 'transfer_received', 'manual', 'resume',
+                                      'catalog_transfer') \
+            or 'transfer' in str(item.get('workflow_name') or '').lower():
+        _refresh_uploads(catalog)
+        # ...or a catalog transfer's folder: its runner looks now rather than
+        # at its next poll (catalog-transfer-spec.md section 6.5).
+        catalog_transfer_runner.wake_all()
     # Whatever it did, the Dashboard's cached counts may now be behind: the
     # next visit rebuilds them (dashboard-specs.md section 4). Even a failed
     # run counts - it shows on the Dashboard as one.
@@ -18534,6 +20131,245 @@ def start_receive_transfer(catalog_id):
                     'destination': destination}), 201
 
 
+# ─── Uploads from the browser (documentation/specs/upload-spec.md) ───────────
+#
+# Chunked: the gateway refuses any request over 100 MB and the backend has eight
+# request threads, so a file arrives as 8 MiB PUTs at an offset (section 6).
+# Rows: upload_batches.py. Files on disk, ZIPs, publishing: upload_store.py.
+
+_upload_emit_at = {}
+
+
+def _upload_context(catalog_id, upload_id=None):
+    """(catalog, db_path, batch) or an error response tuple."""
+    catalog, catalog_db = _get_catalog_db_or_404(catalog_id)
+    if not catalog:
+        return None, (jsonify({'error': 'Catalog not found'}), 404)
+    batch = None
+    if upload_id is not None:
+        batch = upload_batches.get(catalog_db.db_path, upload_id)
+        if not batch:
+            return None, (jsonify({'error': 'Upload not found'}), 404)
+    return (catalog, catalog_db.db_path, batch), None
+
+
+def _emit_upload_progress(catalog, batch, current=None, force=False):
+    """At most every 0.5 s per upload, as wormhole's FLUSH_INTERVAL."""
+    key = (catalog.id, batch['id'])
+    now = time.monotonic()
+    if not force and now - _upload_emit_at.get(key, 0) < 0.5:
+        return
+    _upload_emit_at[key] = now
+    data = {'catalog_id': catalog.id, 'upload_id': batch['id'], 'status': batch['status'],
+            'phase': 'uploading', 'received_files': batch['received_files'],
+            'received_bytes': batch['received_bytes'], 'total_files': batch['total_files'],
+            'total_bytes': batch['total_bytes']}
+    if current:
+        data['current'] = current
+    try:
+        socketio.emit('upload_progress', data)
+    except Exception:
+        pass
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/config', methods=['GET'])
+def get_upload_config(catalog_id):
+    ctx, err = _upload_context(catalog_id)
+    if err:
+        return err
+    return jsonify(upload_store.config())
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads', methods=['GET'])
+def list_uploads(catalog_id):
+    ctx, err = _upload_context(catalog_id)
+    if err:
+        return err
+    catalog, db_path, _ = ctx
+    upload_batches.sweep(db_path, lambda folder: upload_store.staging_dir(
+        catalog.target_directory, folder))
+    upload_batches.refresh_after_import(db_path, upload_store.transfers_root(catalog.target_directory))
+    return jsonify(upload_batches.list_batches(db_path, page=request.args.get('page', 1)))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads', methods=['POST'])
+def create_upload(catalog_id):
+    ctx, err = _upload_context(catalog_id)
+    if err:
+        return err
+    catalog, db_path, _ = ctx
+    data = request.get_json(silent=True) or {}
+    entries = data.get('files')
+    if not isinstance(entries, list) or not entries:
+        return jsonify({'error': 'Choose at least one file.', 'code': 'no_files'}), 400
+    if upload_batches.active_count(db_path) >= upload_store.MAX_ACTIVE:
+        return jsonify({'error': f'At most {upload_store.MAX_ACTIVE} uploads can run at once.',
+                        'code': 'too_many_active'}), 409
+    try:
+        files, refused, disk = upload_store.plan(catalog.target_directory, entries)
+    except upload_store.Refused as exc:
+        code = getattr(exc, 'code', 'refused')
+        body = {'error': str(exc), 'code': code}
+        if getattr(exc, 'disk', None):
+            body['disk'] = exc.disk
+        return jsonify(body), 507 if code == 'no_space' else 400
+    if not files:
+        return jsonify({'error': 'None of these files can be uploaded.', 'code': 'no_files',
+                        'refused': refused}), 400
+    user = auth.current_user()
+    upload_id, rows = upload_batches.create_batch(
+        db_path, data.get('label'), user['id'] if user is not None else None, files)
+    batch = upload_batches.get(db_path, upload_id)
+    os.makedirs(upload_store.staging_dir(catalog.target_directory, batch['folder']), exist_ok=True)
+    return jsonify({'upload_id': upload_id, 'folder': batch['folder'],
+                    'chunk_size': upload_store.CHUNK_SIZE, 'files': rows,
+                    'refused': refused, 'disk': disk}), 201
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/<int:upload_id>', methods=['GET'])
+def get_upload(catalog_id, upload_id):
+    ctx, err = _upload_context(catalog_id, upload_id)
+    if err:
+        return err
+    catalog, db_path, batch = ctx
+    if batch['status'] == 'queued':
+        upload_batches.refresh_after_import(
+            db_path, upload_store.transfers_root(catalog.target_directory))
+        batch = upload_batches.get(db_path, upload_id)
+    return jsonify(upload_batches.payload(batch))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/<int:upload_id>/files', methods=['GET'])
+def get_upload_files(catalog_id, upload_id):
+    ctx, err = _upload_context(catalog_id, upload_id)
+    if err:
+        return err
+    _, db_path, _ = ctx
+    return jsonify(upload_batches.list_files(db_path, upload_id,
+                                             page=request.args.get('page', 1),
+                                             per_page=request.args.get('per_page', 50)))
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/<int:upload_id>/files/<int:file_id>/chunk',
+           methods=['PUT'])
+def put_upload_chunk(catalog_id, upload_id, file_id):
+    ctx, err = _upload_context(catalog_id, upload_id)
+    if err:
+        return err
+    catalog, db_path, batch = ctx
+    if batch['status'] not in upload_batches.OPEN_STATUSES:
+        return jsonify({'error': f'This upload is {batch["status"]}.', 'code': 'closed'}), 409
+    row = upload_batches.get_file(db_path, upload_id, file_id)
+    if not row:
+        return jsonify({'error': 'File not found'}), 404
+    try:
+        offset = int(request.args.get('offset', ''))
+    except ValueError:
+        return jsonify({'error': 'offset is required', 'code': 'offset'}), 400
+    try:
+        row = upload_store.write_chunk(catalog.target_directory, db_path, batch, row, offset,
+                                       request.stream, request.content_length)
+    except upload_store.OffsetMismatch as exc:
+        return jsonify({'error': 'The upload continues from another point.',
+                        'code': 'offset', 'received_bytes': exc.received}), 409
+    except upload_store.Refused as exc:
+        return jsonify({'error': str(exc), 'code': 'refused'}), 400
+    batch = upload_batches.get(db_path, upload_id)
+    finished = row['status'] == 'received'
+    if finished:
+        try:
+            socketio.emit('upload_file', {'catalog_id': catalog.id, 'upload_id': upload_id,
+                                          'file_id': file_id, 'status': 'received',
+                                          'received_bytes': row['received_bytes']})
+        except Exception:
+            pass
+    _emit_upload_progress(catalog, batch, force=finished, current={
+        'file_id': file_id, 'name': row['original_path'],
+        'received_bytes': row['received_bytes'], 'size_bytes': row['size_bytes']})
+    return jsonify({'received_bytes': row['received_bytes'], 'status': row['status']})
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/<int:upload_id>/files/<int:file_id>/fail',
+           methods=['POST'])
+def fail_upload_file(catalog_id, upload_id, file_id):
+    ctx, err = _upload_context(catalog_id, upload_id)
+    if err:
+        return err
+    catalog, db_path, batch = ctx
+    row = upload_batches.get_file(db_path, upload_id, file_id)
+    if not row:
+        return jsonify({'error': 'File not found'}), 404
+    error = str((request.get_json(silent=True) or {}).get('error') or 'Gave up on this file.')
+    if upload_batches.fail_file(db_path, upload_id, file_id, error):
+        upload_store.drop_part(catalog.target_directory, batch, row)
+        socketio.emit('upload_file', {'catalog_id': catalog.id, 'upload_id': upload_id,
+                                      'file_id': file_id, 'status': 'failed', 'error': error})
+    return jsonify({'ok': True})
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/<int:upload_id>/complete', methods=['POST'])
+def complete_upload(catalog_id, upload_id):
+    ctx, err = _upload_context(catalog_id, upload_id)
+    if err:
+        return err
+    catalog, db_path, batch = ctx
+    if batch['status'] not in upload_batches.OPEN_STATUSES:
+        return jsonify({'error': f'This upload is {batch["status"]}.', 'code': 'closed'}), 409
+    waiting = upload_batches.waiting_files(db_path, upload_id)
+    if waiting:
+        return jsonify({'error': 'Some files have not finished uploading.',
+                        'code': 'waiting', 'waiting': waiting}), 409
+    if batch['received_files'] == 0:
+        upload_store.cancel(catalog.target_directory, db_path, batch)
+        upload_batches.update(db_path, upload_id, status='failed',
+                              error_message='No file arrived.')
+        return jsonify({'error': 'No file arrived.', 'code': 'empty'}), 409
+    upload_batches.update(db_path, upload_id, status='unpacking')
+    _emit_upload_progress(catalog, upload_batches.get(db_path, upload_id), force=True)
+    upload_store.start_finish(catalog.target_directory, db_path, upload_id,
+                              emit=socketio.emit, catalog_id=catalog.id,
+                              on_published=lambda uid: _queue_upload_import(catalog, uid))
+    return jsonify({'status': 'unpacking'}), 202
+
+
+@app.route('/api/catalogs/<int:catalog_id>/uploads/<int:upload_id>/cancel', methods=['POST'])
+def cancel_upload(catalog_id, upload_id):
+    ctx, err = _upload_context(catalog_id, upload_id)
+    if err:
+        return err
+    catalog, db_path, batch = ctx
+    if batch['status'] not in upload_batches.OPEN_STATUSES:
+        return jsonify({'error': 'Already handed to the import.' if batch['status'] in
+                        ('unpacking', 'queued') else f'This upload is {batch["status"]}.',
+                        'code': 'closed'}), 409
+    upload_store.cancel(catalog.target_directory, db_path, batch)
+    socketio.emit('upload_done', {'catalog_id': catalog.id, 'upload_id': upload_id,
+                                  'status': 'cancelled'})
+    return jsonify({'ok': True})
+
+
+def _resume_uploads_after_restart():
+    """At start-up: 'uploading' becomes 'paused'; an interrupted unpack starts again."""
+    try:
+        catalogs = Catalog.get_all()
+    except Exception:
+        return
+    for catalog in catalogs:
+        path = os.path.join(catalog.target_directory or '', 'workflow_results.db')
+        if not catalog.target_directory or not os.path.exists(path):
+            continue
+        try:
+            for upload_id in upload_batches.after_restart(path):
+                upload_store.start_finish(
+                    catalog.target_directory, path, upload_id, emit=socketio.emit,
+                    catalog_id=catalog.id,
+                    on_published=lambda uid, c=catalog: _queue_upload_import(c, uid))
+            upload_batches.sweep(path, lambda folder, t=catalog.target_directory:
+                                 upload_store.staging_dir(t, folder))
+        except Exception as exc:
+            print(f'[uploads] could not resume uploads in {catalog.name}: {exc}')
+
+
 @app.route('/api/catalogs/<int:catalog_id>/transfers', methods=['GET'])
 def list_album_transfers(catalog_id):
     catalog, catalog_db = _get_catalog_db_or_404(catalog_id)
@@ -18812,6 +20648,10 @@ def _reap_orphan_transfers():
 if os.environ.get('DISABLE_WORKFLOW_SCHEDULER', '').lower() not in ('1', 'true', 'yes'):
     threading.Thread(target=_reap_orphan_transfers, daemon=True,
                      name='wormhole-orphans').start()
+    threading.Thread(target=_resume_uploads_after_restart, daemon=True,
+                     name='upload-resume').start()
+    threading.Thread(target=_resume_catalog_transfers_after_restart, daemon=True,
+                     name='catalog-transfer-resume').start()
 
 if __name__ == '__main__':
     # Development entrypoint only - containers run gunicorn (see Dockerfile).

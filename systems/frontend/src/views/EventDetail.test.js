@@ -30,6 +30,7 @@ jest.mock('../services/api', () => {
       locate: () => ok(mockState.located),
     },
     locationAPI: { getAll: () => ok([]) },
+    albumAPI: { getAll: () => ok([{ id: 4, name: 'Trips', mode: 'tools' }]) },
     userSettingsAPI: { get: () => ok({}) },
     photoAPI: {
       getDateBatch: () => ok(mockState.batch),
@@ -104,17 +105,23 @@ afterEach(() => {
   container.remove();
 });
 
-test('Details, Date, Add Location and Merge share one row in equal columns', async () => {
+test('the cards stand in a left column, as on Photos, with the photos beside them', async () => {
   await open('/events/7/12');
-  const rows = container.querySelectorAll('.row.mb-4');
-  expect(rows).toHaveLength(1);
-  const cols = [...rows[0].children];
-  // Every card is an auto column (`col-md`, no number): Bootstrap splits the
-  // row evenly. The event has no location, so Add Location is open.
-  expect(cols.map((c) => c.className.split(' ').filter((k) => k.startsWith('col-')))).toEqual(
-    [['col-md'], ['col-md'], ['col-md'], ['col-md']]);
-  expect(cols[1].textContent).toContain('Modify dates');
-  expect(cols[3].textContent).toContain('Merge event');
+  const left = container.querySelector('[data-testid="event-left-column"]');
+  // The Photos page's left column width: two twelfths.
+  expect(left.className.split(' ')).toContain('col-md-2');
+  const cards = [...left.querySelector('.row').children];
+  // Every card takes the column's full width, one under the other. The event
+  // has no location, so Add Location is open.
+  expect(cards.every((c) => c.className.split(' ').includes('col-12'))).toBe(true);
+  expect(cards).toHaveLength(5);
+  expect(cards[1].textContent).toContain('Modify dates');
+  expect(cards[3].textContent).toContain('Merge event');
+  expect(cards[4].querySelector('[data-testid="event-to-album"]')).not.toBeNull();
+  // The photos are the next column of the same row.
+  const gallery = left.nextElementSibling;
+  expect(gallery.className.split(' ')).toContain('col-md-10');
+  expect(gallery.textContent).toContain('Photos');
 });
 
 test('the banner follows the batch, then the rebuild, then lands on the successor event', async () => {

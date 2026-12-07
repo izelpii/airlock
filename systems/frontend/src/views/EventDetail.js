@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { NEEDS_RENDERED_COPY } from '../utils/mediaTypes';
 import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
 import {
   CCard,
@@ -27,6 +28,7 @@ import {
 import CIcon from '@coreui/icons-react';
 import EventMergeCard from '../components/EventMergeCard';
 import EventDateCard from '../components/EventDateCard';
+import EventToAlbumCard from '../components/EventToAlbumCard';
 import {
   cilArrowLeft,
   cilCalendar,
@@ -109,7 +111,8 @@ function toInputDatetime(dt) {
 const DISPLAYABLE_IMAGE_EXTS = new Set([
   'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'svg', 'avif',
 ]);
-const NEEDS_ALTERNATIVE_EXTS = new Set(['heic', 'heif', 'cr3', 'cr2', 'nef', 'arw', 'dng', 'raf', 'orf', 'rw2']);
+// From utils/mediaTypes.js, the one browser-side list (fix-raw-import-spec.md).
+const NEEDS_ALTERNATIVE_EXTS = new Set([...NEEDS_RENDERED_COPY].map((e) => e.slice(1)));
 
 function getFileExtension(fileName) {
   if (!fileName) return '';
@@ -1675,11 +1678,17 @@ const EventDetail = () => {
       </CButton>
 
       {renderBatchBanner()}
+      </div>{/* end topSectionRef */}
 
-      {/* Top row: Event Info Card + Location Card (side by side when adding/editing location OR when no locations in view mode) */}
-      <CRow className="mb-4 g-3">
+      {/* Two columns, as on the Photos page: the event's cards on the left
+          (the width of the Photos page's left column), its photos beside
+          them. Only the back button and the banner are in the measured top
+          section now, so the gallery fills the height of the window. */}
+      <CRow className="g-3">
+        <CCol md={2} data-testid="event-left-column">
+        <CRow className="g-3">
         {/* Event Info Card */}
-        <CCol md>
+        <CCol xs={12}>
           <CCard className="h-100">
             <CCardHeader className="d-flex justify-content-between align-items-center">
               <div className="d-flex align-items-center gap-2">
@@ -1820,7 +1829,7 @@ const EventDetail = () => {
 
                   {/* Start / End */}
                   <CRow className="mb-3 g-3">
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Start *</label>
                       <CFormInput
                         type="datetime-local"
@@ -1828,7 +1837,7 @@ const EventDetail = () => {
                         onChange={handleChange('start_time')}
                       />
                     </CCol>
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>End</label>
                       <CFormInput
                         type="datetime-local"
@@ -1851,7 +1860,7 @@ const EventDetail = () => {
 
                   {/* Lat / Lng */}
                   <CRow className="mb-3 g-3">
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Latitude</label>
                       <CFormInput
                         type="number"
@@ -1861,7 +1870,7 @@ const EventDetail = () => {
                         placeholder="e.g. 40.7128"
                       />
                     </CCol>
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Longitude</label>
                       <CFormInput
                         type="number"
@@ -1944,7 +1953,7 @@ const EventDetail = () => {
 
         {/* Date Card - directly after Details, so it sits between Details and
             any location card (section 3.1). */}
-        <CCol md>
+        <CCol xs={12}>
           <EventDateCard
             event={event}
             onModify={() => navigate(`/events/${catalogId}/${eventId}/dates`)}
@@ -1953,7 +1962,7 @@ const EventDetail = () => {
 
         {/* Add Location Card - shown in view mode when no locations exist */}
         {showAddLocationCard && (
-          <CCol md>
+          <CCol xs={12}>
             <CCard className="h-100" style={{ borderColor: '#198754' }}>
               <CCardHeader
                 className="d-flex justify-content-between align-items-center"
@@ -1997,7 +2006,7 @@ const EventDetail = () => {
 
         {/* Add Location Card - shown when adding a new location */}
         {isAddingLocation && (
-          <CCol md>
+          <CCol xs={12}>
             <CCard className="h-100" style={{ borderColor: '#198754' }}>
               <CCardHeader
                 className="d-flex justify-content-between align-items-center"
@@ -2052,7 +2061,7 @@ const EventDetail = () => {
 
                   {/* Lat / Long */}
                   <CRow className="mb-3 g-3">
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Latitude</label>
                       <CFormInput
                         type="text"
@@ -2061,7 +2070,7 @@ const EventDetail = () => {
                         placeholder="e.g. 40.7851"
                       />
                     </CCol>
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Longitude</label>
                       <CFormInput
                         type="text"
@@ -2111,7 +2120,7 @@ const EventDetail = () => {
 
         {/* Map Panel - shown when "Use Map" is clicked in Add Location */}
         {showMapPanel && (
-          <CCol md>
+          <CCol xs={12}>
             <CCard className="h-100 border-info">
               <CCardHeader className="d-flex justify-content-between align-items-center bg-info bg-opacity-10">
                 <div className="d-flex align-items-center gap-2">
@@ -2172,7 +2181,7 @@ const EventDetail = () => {
 
         {/* Edit Location Card */}
         {isEditingLocation && (
-          <CCol md>
+          <CCol xs={12}>
             <CCard className="h-100" style={{ borderColor: '#198754' }}>
               <CCardHeader
                 className="d-flex justify-content-between align-items-center"
@@ -2228,7 +2237,7 @@ const EventDetail = () => {
 
                   {/* Lat / Long */}
                   <CRow className="mb-3 g-3">
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Latitude</label>
                       <CFormInput
                         type="number"
@@ -2238,7 +2247,7 @@ const EventDetail = () => {
                         placeholder="e.g. 40.7851"
                       />
                     </CCol>
-                    <CCol md={6}>
+                    <CCol xs={12}>
                       <label className="form-label fw-semibold" style={{ fontSize: '0.82rem' }}>Longitude</label>
                       <CFormInput
                         type="number"
@@ -2277,10 +2286,9 @@ const EventDetail = () => {
         )}
 
         {/* Merge into an event on the same day, the day before or the day
-            after: the row's last card. Inside the measured top section, so the
-            gallery below sizes itself around it. */}
+            after. */}
         {showMergeCard && event && (
-          <CCol md>
+          <CCol xs={12}>
             <EventMergeCard
               catalogId={catalogId}
               event={event}
@@ -2288,10 +2296,20 @@ const EventDetail = () => {
             />
           </CCol>
         )}
-      </CRow>
-      </div>{/* end topSectionRef */}
+
+        {/* Add every photo of the event to an album, as a section named
+            after the event (EventToAlbumCard). */}
+        {event && (
+          <CCol xs={12}>
+            <EventToAlbumCard catalogId={catalogId} eventId={eventId}
+                              photoCount={event.file_count ?? displayFiles.length} />
+          </CCol>
+        )}
+        </CRow>
+        </CCol>
 
       {/* Photo Gallery Card */}
+        <CCol md={10}>
         <CCard>
           <CCardHeader className="d-flex align-items-center">
             <strong>Photos</strong>
@@ -2536,6 +2554,8 @@ const EventDetail = () => {
           )}
         </CCardBody>
       </CCard>
+        </CCol>
+      </CRow>
 
       {/* ─── Preview overlay ──────────────────────────────────────────────
           What a plain click on a tile now does. Deliberately not a CModal:

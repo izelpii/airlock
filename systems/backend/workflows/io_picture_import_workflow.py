@@ -15,6 +15,7 @@ from datetime import datetime
 # Add parent directory to path to import catalog module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from catalog import Catalog
+import moved_assets
 
 # Add workflows directory to path to import lib module
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -73,6 +74,7 @@ from lib.import_pipeline import (
 )
 # Move mode: what an import does to its source afterwards (ingest-move-spec.md).
 from lib.import_move import MoveMode, OP_MOVE, PENDING_DELETE, PENDING_MOVE
+from lib.ingest_io import link_from_catalog_transfer, link_staged
 
 
 # ─── Subprocess progress helpers ──────────────────────────────────────────────
@@ -209,8 +211,10 @@ def generate_new_filename(file_path, sha256_hash, exif_data=None, source_dir=Non
 def extract_date_from_directory_path(file_path, source_dir):
     """
     Extract year, month, and day from directory structure
-    Expected structure: source_dir/YYYY/MM/filename or source_dir/YYYY/MM/DD/filename
-    
+    Expected structure: source_dir/YYYY/MM/filename or source_dir/YYYY/MM/DD/filename,
+    or else a folder named with a date - "May 7, 2016", "Place, April 19, 2016",
+    "7 May 2016", "2016-05-07" (_date_in_folder_name)
+
     Args:
         file_path: Full path to the file
         source_dir: Base source directory
@@ -250,11 +254,64 @@ def extract_date_from_directory_path(file_path, source_dir):
         
         if year and month:
             return {'year': year, 'month': month, 'day': day}
-        
+
+        # No YYYY/MM layout: a date in a folder's NAME. The folder nearest the
+        # file wins, and the source folder's own name counts too, so importing
+        # "May 7, 2016" itself dates its photos as well as importing its parent.
+        for part in reversed([os.path.basename(os.path.normpath(source_dir))] + dir_parts):
+            named = _date_in_folder_name(part)
+            if named:
+                return named
+
         return None
     except Exception as e:
         print(f"Error extracting date from directory path {file_path}: {e}")
         return None
+
+
+# A date as a folder NAME carries it - Apple Photos exports one folder per
+# moment, "May 7, 2016" or "Riverside Park - Elm St, April 19, 2016", and their
+# photos often have no date of their own. A file with no EXIF date used to
+# fall through to the filesystem tier and be filed under the day it was copied.
+#
+# The date must END the name (anything may come before it - a place, an event)
+# and be a whole day: month name, day, year in either order, or YYYY-MM-DD. A
+# purely numeric 05-07-2016 is NOT read: May 7 and July 5 are both plausible.
+_MONTHS = {name: n for n, names in enumerate((
+    ('january', 'jan'), ('february', 'feb'), ('march', 'mar'), ('april', 'apr'),
+    ('may',), ('june', 'jun'), ('july', 'jul'), ('august', 'aug'),
+    ('september', 'sep', 'sept'), ('october', 'oct'), ('november', 'nov'),
+    ('december', 'dec')), 1) for name in names}
+_MONTH_RE = '|'.join(sorted(_MONTHS, key=len, reverse=True))
+_FOLDER_DATES = (
+    # May 7, 2016  ·  Dec. 25 2015  ·  Place, April 19, 2016
+    re.compile(rf'(?<![a-z])(?P<mon>{_MONTH_RE})\.?\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y>\d{{4}})\s*$', re.I),
+    # 7 May 2016  ·  7 May, 2016
+    re.compile(rf'(?<!\d)(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<mon>{_MONTH_RE})\.?,?\s+(?P<y>\d{{4}})\s*$', re.I),
+    # 2016-05-07  ·  Trip 2016_05_07
+    re.compile(r'(?<!\d)(?P<y>\d{4})(?P<s>[-_.])(?P<m>\d{2})(?P=s)(?P<d>\d{2})\s*$'),
+)
+
+
+def _date_in_folder_name(name):
+    """{'year','month','day'} for a folder named with a whole date, else None.
+    The year must be plausible (_is_valid_year): Apple names a moment with no
+    date "December 31, 1", which must not file anything in the year 1."""
+    for pattern in _FOLDER_DATES:
+        m = pattern.search(name or '')
+        if not m:
+            continue
+        year, day = int(m.group('y')), int(m.group('d'))
+        month = (_MONTHS[m.group('mon').lower()] if 'mon' in m.groupdict()
+                 else int(m.group('m')))
+        if not _is_valid_year(year):
+            return None
+        try:
+            datetime(year, month, day)
+        except ValueError:
+            return None
+        return {'year': str(year), 'month': f'{month:02d}', 'day': f'{day:02d}'}
+    return None
 
 # A date in a file name, optionally followed by a time of day. The date is
 # YYYYMMDD or YYYY-MM-DD (any one of - _ . used for both separators); the time
@@ -959,10 +1016,12 @@ def render_video_task(task):
     """
     A playable proxy and a poster frame (documentation/specs/video-spec.md).
 
-    create_video_proxy returns {'action': 'passthrough'} with no path when the
-    source already streams in a browser, in which case there is nothing to
-    record and the frontend plays the original. The poster is registered as
-    TYPE THUMBNAIL so every existing thumbnail path works for videos.
+    A source that already streams in a browser comes back as 'passthrough' WITH
+    a path - the original hard-linked into cache/Videos - and is recorded like
+    any proxy, so a published album can play it (player-api-spec.md section 9, P1).
+    Only when that could not be placed is there no path and nothing to record.
+    The poster is registered as TYPE THUMBNAIL so every existing thumbnail path
+    works for videos.
     """
     target_path = task['target_path']
     target_dir = task['target_dir']
@@ -1532,6 +1591,16 @@ class _ImportRun(MoveMode):
             return calculate_sha256(path), None
         ext = os.path.splitext(path)[1].lower()
         staged_abs = os.path.join(self._staging_dir_for(path), f"{item['id']}{ext}")
+        if link_from_catalog_transfer(self.source_dir, path):
+            # A catalog transfer's file is linked, not copied
+            # (catalog-transfer-spec.md section 6.4.1). A duplicate's link is
+            # discarded with every other duplicate's staged copy.
+            try:
+                sha = calculate_sha256(path)
+                link_staged(path, staged_abs)
+                return sha, os.path.relpath(staged_abs, self.target_dir)
+            except OSError as exc:
+                print(f'Could not link {os.path.basename(path)} ({exc}); copying it instead')
         try:
             sha = hash_and_stage(path, staged_abs)
         except OSError as exc:
@@ -1597,6 +1666,19 @@ class _ImportRun(MoveMode):
                       AND EXISTS (SELECT 1 FROM file_contents fc
                                    WHERE fc.sha256_hash = import_items.sha256)''',
                 (eid,)).rowcount
+            # 1b. Moved out of this catalog by a catalog transfer: no row is
+            #     left, but the file must not come back (catalog-transfer-spec.md
+            #     section 8.5). A duplicate with neither duplicate_of nor
+            #     duplicate_item; _write_duplicate_ops records why.
+            try:
+                n_cat += conn.execute(
+                    '''UPDATE import_items SET state='duplicate'
+                        WHERE execution_id=? AND state='probed' AND sha256 IS NOT NULL
+                          AND EXISTS (SELECT 1 FROM moved_assets m
+                                       WHERE m.sha256_hash = import_items.sha256)''',
+                    (eid,)).rowcount
+            except sqlite3.OperationalError:
+                pass                    # no moved_assets table: nothing was ever moved
             # 2. Twice in this run. The winner is the smallest source path -
             #    deterministic, where the old loop kept whichever os.walk met
             #    first.
@@ -1762,8 +1844,41 @@ class _ImportRun(MoveMode):
         except Exception:
             return None
 
+    def _write_moved_away_ops(self):
+        """The audit rows for files skipped because a catalog transfer moved them out."""
+        try:
+            rows = self.read.execute(
+                '''SELECT i.source_path, i.size, i.sha256, i.new_filename, i.creation_ts,
+                          (SELECT m.target_catalog_name FROM moved_assets m
+                            WHERE m.sha256_hash = i.sha256 ORDER BY m.id DESC LIMIT 1) AS target,
+                          (SELECT m.moved_at FROM moved_assets m
+                            WHERE m.sha256_hash = i.sha256 ORDER BY m.id DESC LIMIT 1) AS moved_at
+                     FROM import_items i
+                    WHERE i.execution_id=? AND i.state='duplicate'
+                      AND i.duplicate_of IS NULL AND i.duplicate_item IS NULL
+                      AND EXISTS (SELECT 1 FROM moved_assets m
+                                   WHERE m.sha256_hash = i.sha256)''',
+                (self.eid_key,)).fetchall()
+        except sqlite3.OperationalError:
+            return
+        batch = []
+        for r in rows:
+            reason = moved_assets.skip_reason({'target_catalog_name': r['target'],
+                                               'moved_at': r['moved_at']})
+            if self.move_mode:
+                batch.append(self._duplicate_moved_op(None, r['source_path'], r['sha256'],
+                                                      None, None, r['size'], reason=reason))
+                continue
+            print(f"Skipping {os.path.basename(r['source_path'])}: {reason}")
+            batch.append((self.eid, None, 'index' if self.reference_mode else 'skip',
+                          r['source_path'], self._would_be_target(r), None, 'skipped',
+                          f"{reason}; SHA256: {r['sha256']}"))
+        if batch:
+            self._submit_ops(batch)
+
     def _write_duplicate_ops(self, catalogue):
         if catalogue:
+            self._write_moved_away_ops()
             sql = ('SELECT i.id, i.source_path, i.size, i.sha256, i.new_filename, i.creation_ts, '
                    'i.duplicate_of AS existing_id, fc.file_name AS existing_name, '
                    'fc.removed_at AS existing_removed '
@@ -2352,11 +2467,17 @@ class _ImportRun(MoveMode):
                                  (r['duration'], r['id']))
                 except sqlite3.Error as exc:
                     print(f'Could not record duration: {exc}')
+            # A RAW nothing can preview is a photo without one, not a failure
+            # (fix-raw-import-spec.md section 7.3).
+            state = ('rendered' if r['ok'] else
+                     'not_renderable' if r.get('not_renderable') else 'render_failed')
             conn.execute('UPDATE import_items SET state=?, phase_error=?, '
                          'updated_at=CURRENT_TIMESTAMP WHERE id=?',
-                         ('rendered' if r['ok'] else 'render_failed', r['error'], r['id']))
+                         (state, r['error'], r['id']))
             if r['ok']:
                 self.progress.bump('render', done=1)
+            elif state == 'not_renderable':
+                self.progress.bump('render', skipped=1)
             else:
                 self.progress.bump('render', failed=1)
         self.writer.submit(_fn)
@@ -2432,7 +2553,8 @@ def execute(source_dir, target_dir, files, progress_callback, catalog_id=None, c
     extract date from EXIF/directory/filename, extract EXIF data, and record
     everything in the catalog database.
 
-    Expected directory structure: source_dir/YYYY/MM/filename or source_dir/YYYY/MM/DD/filename
+    Expected directory structure: source_dir/YYYY/MM/filename or source_dir/YYYY/MM/DD/filename,
+    or folders named with a date ("May 7, 2016")
     Date extraction priority: EXIF > Directory structure > Filename pattern > Filesystem
 
     Args:

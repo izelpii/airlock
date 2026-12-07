@@ -138,6 +138,8 @@ Find Faces → pets /detect (YOLOX-Tiny) → pet_detections + crops
 Measure and Match Pets  pe_identify_pets.py → pets /embed (animal CLIP) → pet_similarity_scores
 Group Unnamed Pets      pe_cluster_pets.py → pet_clusters (trimmed to their core, rest regrouped)
 Pets / Identify pets pages → a pet is a people row with kind = pet
+Index Photos for Image Search  ai_index_images.py → clip /embed-batch (DINOv2 ViT-S/14) → embeddings.db
+Reverse image search page → POST/GET /similar → clip /embed (uploads only) → in-memory matrix → results
 ```
 
 Pets never enter the human reference set: faces live in `face_detections`,

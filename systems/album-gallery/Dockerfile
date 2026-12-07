@@ -20,7 +20,7 @@ WORKDIR /app
 # It used to need image-size to answer /api/dimensions, and that route is gone —
 # image sizes are baked into each album manifest at publish time, because a
 # packed bundle on a static host has no server to ask.
-COPY server.mjs ./
+COPY server.mjs gallery-core.mjs player-api.mjs ./
 RUN echo '{"name":"album-gallery-server","private":true,"type":"module"}' > package.json
 
 # Copy the Vite build output from the builder stage

@@ -28,7 +28,8 @@ import {
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilPlus, cilFace, cilCalendar, cilLocationPin, cilCamera, cilPeople, cilPencil, cilCheck, cilLayers, cilPaw } from '@coreui/icons';
-import api, { faceDetectionAPI, photoAPI, petAPI, peopleCategoryAPI, photoEditAPI } from '../services/api';
+import api, { aiTagAPI, faceDetectionAPI, photoAPI, petAPI, peopleCategoryAPI, photoEditAPI } from '../services/api';
+import { aiConfidence, aiLabel } from '../utils/aiTags';
 import { useCatalog } from '../context/CatalogContext';
 import { MONTH_NAMES } from '../utils/dateGrouping';
 import { categoryOf, categoryTabs, countByCategory, openingTab } from '../utils/peopleCategories';
@@ -36,10 +37,12 @@ import { usePhotoScope } from '../hooks/usePhotoScope';
 import { getTimezoneOptions, getBrowserTimezone } from '../utils/timezones';
 import { applyTool, cssTransform, delta as orientationDelta, swaps, summary as editSummary } from '../utils/orientation';
 import { bumpEditVersion, editVersionOf } from '../utils/editVersions';
+import DateFlag from '../components/DateFlag';
 import BasicEditorTools from '../components/BasicEditorTools';
 import { API_HOST, VISION_HOST, PEOPLE_PHOTOS_BASE_URL, galleryThumbUrl } from '../config';
 import { Filmstrip } from '../components/Filmstrip';
 import CatalogFileCard from '../components/CatalogFileCard';
+import AddToAlbumCard from '../components/AddToAlbumCard';
 import { describeRebuildOf } from '../utils/eventsRebuild';
 
 // ─── Date helpers (same as PhotoDetail) ──────────────────────────────────────
@@ -727,27 +730,34 @@ const Photos = () => {
       const isSelected = selectedFace?.id === face.id;
       const isRemoveTagHovered = hoveredRemoveTagId === face.id;
       
+      // A face with only an AI tag is the model's guess, not a name: drawn
+      // dashed, in the human-tag green at 70%, labelled "Ana? · AI 98%"
+      // (ai-face-tags-spec.md 9.1). A human tag always wins.
+      const aiOnly = !face.person_id && face.ai_tag;
+      const tagColor = face.person_id ? '#28a745' : (aiOnly ? 'rgba(40, 167, 69, 0.7)' : '#007bff');
       if (isSelected) {
         ctx.strokeStyle = '#ffc107';
         ctx.lineWidth = 5;
       } else if (isHovered) {
-        ctx.strokeStyle = face.person_id ? '#28a745' : '#007bff';
+        ctx.strokeStyle = tagColor;
         ctx.lineWidth = 5;
       } else {
-        ctx.strokeStyle = face.person_id ? '#28a745' : '#007bff';
+        ctx.strokeStyle = tagColor;
         ctx.lineWidth = 3;
       }
       
+      if (aiOnly) ctx.setLineDash([10, 6]);
       ctx.strokeRect(face.x, face.y, face.w, face.h);
+      ctx.setLineDash([]);
       
-      const label = face.person_name || `Face ${index + 1}`;
+      const label = face.person_name || (aiOnly ? aiLabel(face.ai_tag) : `Face ${index + 1}`);
       ctx.font = '16px Arial';
       const textWidth = ctx.measureText(label).width;
       
       if (isSelected) {
         ctx.fillStyle = '#ffc107';
       } else {
-        ctx.fillStyle = face.person_id ? '#28a745' : '#007bff';
+        ctx.fillStyle = tagColor;
       }
       
       ctx.fillRect(face.x, face.y - 25, textWidth + 10, 25);
@@ -1038,13 +1048,8 @@ const Photos = () => {
     try {
       await faceDetectionAPI.tagFace(taggingCatalog, selectedFace.id, personId);
       
-      const updatedFaces = detectedFaces.map(f => {
-        if (f.id === selectedFace.id) {
-          const person = people.find(p => p.id === personId);
-          return { ...f, person_id: personId, person_name: person?.name || null };
-        }
-        return f;
-      });
+      const updatedFaces = withHumanTag(detectedFaces, selectedFace.id, personId,
+                                        people.find(p => p.id === personId)?.name || null);
       
       setDetectedFaces(updatedFaces);
       drawFacesOnCanvas(updatedFaces);
@@ -1052,6 +1057,37 @@ const Photos = () => {
       setSelectedFace(null);
     } catch (err) {
       setError('Failed to tag face');
+    }
+  };
+
+  // A human tag wins over the AI's guess: on the face, and for that person on
+  // every other face of the photo (ai-face-tags-spec.md 4.3, I2/I3).
+  const withHumanTag = (faces, faceId, personId, personName) => faces.map(f => {
+    if (f.id === faceId) return { ...f, person_id: personId, person_name: personName, ai_tag: null };
+    if (personId && f.ai_tag?.person_id === personId) return { ...f, ai_tag: null };
+    return f;
+  });
+
+  const handleAcceptAiTag = async (face) => {
+    try {
+      await aiTagAPI.accept(taggingCatalog, face.id, face.ai_tag.person_id);
+      const updatedFaces = withHumanTag(detectedFaces, face.id, face.ai_tag.person_id,
+                                        face.ai_tag.person_name);
+      setDetectedFaces(updatedFaces);
+      drawFacesOnCanvas(updatedFaces);
+    } catch (err) {
+      setError(err?.response?.data?.error || 'Failed to confirm the AI tag');
+    }
+  };
+
+  const handleRejectAiTag = async (face) => {
+    try {
+      await aiTagAPI.reject(taggingCatalog, face.id, face.ai_tag.person_id);
+      const updatedFaces = detectedFaces.map(f => (f.id === face.id ? { ...f, ai_tag: null } : f));
+      setDetectedFaces(updatedFaces);
+      drawFacesOnCanvas(updatedFaces);
+    } catch (err) {
+      setError('Failed to reject the AI tag');
     }
   };
 
@@ -1801,8 +1837,17 @@ const Photos = () => {
       {catalogImages.length > 0 && (
         <div>
           <CRow className="g-3">
-                  {/* ── Left column: Basic Editor, Date, Event, People, Location, Description ── */}
+                  {/* ── Left column: Basic Editor, Date, Event, Add to album, People, Location, Description ── */}
                   <CCol md={2} className="d-flex flex-column gap-3">
+                    {/* Reverse image search from this photo
+                        (reverseImageSearch-spec.md section 9.4). */}
+                    {activeCatalog.image_search_enabled && currentImage && (
+                      <CButton size="sm" color="primary" variant="outline" data-testid="find-similar"
+                               title="Find photos and videos that look like this one"
+                               onClick={() => routerNavigate(`/search/image?file=${currentImage.id}`)}>
+                        Find similar
+                      </CButton>
+                    )}
                     {/* ── Basic Editor (basic-photo-editing.md 3.1) ── */}
                     {photoDetail && !photoDetail.removed_at && (
                       <CCard>
@@ -1892,6 +1937,7 @@ const Photos = () => {
                             </div>
                           </>
                         ) : (
+                          <>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
                             {(() => {
                               const _src = photoDetail?.master_datetime;
@@ -1955,6 +2001,15 @@ const Photos = () => {
                               );
                             })()}
                           </div>
+                          {photoDetail && currentImage && (
+                            <DateFlag
+                              fileId={currentImage.id}
+                              invalid={photoDetail.date_invalid}
+                              source={photoDetail.master_datetime_source}
+                              onChange={(next) => setPhotoDetail((prev) => (prev ? { ...prev, date_invalid: next } : prev))}
+                            />
+                          )}
+                          </>
                         )}
                       </CCardBody>
                     </CCard>
@@ -1999,6 +2054,11 @@ const Photos = () => {
                         )}
                       </CCardBody>
                     </CCard>
+
+                    {/* ── Add to album ── */}
+                    {currentImage && !photoDetail?.removed_at && (
+                      <AddToAlbumCard catalogId={activeCatalog.id} fileId={currentImage.id} />
+                    )}
 
                     {/* ── People ── */}
                     <CCard>
@@ -2483,10 +2543,30 @@ const Photos = () => {
                                     >
                                       <div className="d-flex justify-content-between align-items-center">
                                         <span>
-                                          {face.person_name || `Face ${index + 1}`}
+                                          {face.person_name || (face.ai_tag
+                                            ? <em data-testid="ai-face-label">{face.ai_tag.person_name} ({aiConfidence(face.ai_tag.confidence)})</em>
+                                            : `Face ${index + 1}`)}
                                         </span>
                                         {face.person_name && (
                                           <CBadge color="success">Tagged</CBadge>
+                                        )}
+                                        {/* The AI's guess: ✓ makes it a tag you gave, ✗ says
+                                            no for good (ai-face-tags-spec.md 9.1). */}
+                                        {!face.person_name && face.ai_tag && (
+                                          <span className="d-flex gap-1">
+                                            <CButton size="sm" color="success" variant="ghost"
+                                                     title={`Yes, ${face.ai_tag.person_name}`}
+                                                     data-testid="ai-accept"
+                                                     onClick={(e) => { e.stopPropagation(); handleAcceptAiTag(face); }}>
+                                              ✓
+                                            </CButton>
+                                            <CButton size="sm" color="danger" variant="ghost"
+                                                     title={`Not ${face.ai_tag.person_name}`}
+                                                     data-testid="ai-reject"
+                                                     onClick={(e) => { e.stopPropagation(); handleRejectAiTag(face); }}>
+                                              ✗
+                                            </CButton>
+                                          </span>
                                         )}
                                       </div>
                                     </CListGroupItem>

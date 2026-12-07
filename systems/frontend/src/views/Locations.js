@@ -14,13 +14,13 @@ import {
   CFormLabel,
   CSpinner,
   CAlert,
-  CBadge,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilPlus, cilCheckAlt, cilBan } from '@coreui/icons';
 import { locationAPI } from '../services/api';
 import LocationCard, { CARD_WIDTH, CARD_HEIGHT } from '../components/LocationCard';
 import { useCatalog } from '../context/CatalogContext';
+import { StatusPill } from '../components/CardChrome';
 
 const Locations = () => {
   const navigate = useNavigate();
@@ -323,10 +323,7 @@ const Locations = () => {
                  still Confirm, because that is the verb; this is the state it
                  leaves behind. */
               badge={location.confirmed ? (
-                <CBadge color="success"
-                        style={{ fontSize: '0.68rem', display: 'inline-block' }}>
-                  ✓ Verified
-                </CBadge>
+                <StatusPill colour="#2e7d32" border="#a5d6a7">✓ Verified</StatusPill>
               ) : null}
               coverFileId={location.cover_file_id}
               latitude={location.latitude}

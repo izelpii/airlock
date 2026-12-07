@@ -3,6 +3,7 @@ import { CCard, CCardBody, CCardHeader } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
 import { cilCheckCircle } from '@coreui/icons';
 import ChangeDateTool, { dateSpan, describeSpan } from './ChangeDateTool';
+import DateFlagTool from './DateFlagTool';
 
 // ─── A saved search's tool panel ──────────────────────────────────────────────
 // saved-search-tools-spec.md sections 3 and 4.3. The left column of a saved
@@ -49,7 +50,7 @@ const SelectionCard = ({ selectedIds, takenById, typeById }) => {
 
 const SavedSearchTools = ({
   catalogId, savedSearchId, selectedIds, takenById, typeById, canEdit, indexInPlace,
-  busy, onDateChangeStarted,
+  busy, onDateChangeStarted, invalidById = new Map(), onDateFlagsChanged,
 }) => (
   <div className="d-flex flex-column gap-3"
        style={{ position: 'sticky', top: '1rem', maxHeight: 'calc(100vh - 2rem)', overflowY: 'auto' }}>
@@ -63,6 +64,13 @@ const SavedSearchTools = ({
       indexInPlace={indexInPlace}
       busy={busy}
       onStarted={onDateChangeStarted}
+    />
+    <DateFlagTool
+      catalogId={catalogId}
+      selectedIds={selectedIds}
+      invalidById={invalidById}
+      canEdit={canEdit}
+      onChanged={onDateFlagsChanged}
     />
   </div>
 );

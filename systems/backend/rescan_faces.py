@@ -80,6 +80,7 @@ def main():
         + (f" AND file_id IN ({','.join('?' * len(args.file_id))})" if args.file_id else ''),
         params).fetchone()[0]
     protected = cur.execute(
+        # 'Auto-Confirmed' is no longer written (ai-face-tags-spec.md 10).
         "SELECT COUNT(*) FROM face_detections WHERE source IN ('Manual','Auto-Confirmed')"
         + (f" AND file_id IN ({','.join('?' * len(args.file_id))})" if args.file_id else ''),
         params).fetchone()[0]

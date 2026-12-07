@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { isRaw } from '../utils/mediaTypes';
+import './Filmstrip.css';
 import CIcon from '@coreui/icons-react';
 import { cilImage } from '@coreui/icons';
 
@@ -63,6 +65,7 @@ const tileStyle = (isActive) => ({
  *        .MOV into an <img>. The caller decides.
  */
 const FilmstripThumb = ({ src, title, isActive, onClick, register }) => {
+  const [broken, setBroken] = useState(false);
   const [show, setShow] = useState(
     // eager for the selected tile: arrow-key browsing scrolls it into view and
     // waiting for the observer would show a grey box first. And eager for
@@ -80,15 +83,25 @@ const FilmstripThumb = ({ src, title, isActive, onClick, register }) => {
 
   return (
     <div ref={boxRef} onClick={onClick} title={title} style={tileStyle(isActive)}>
-      {show && src && (
+      {show && src && !broken && (
         <img
           src={src}
           alt={title || ''}
           loading="lazy"
           decoding="async"
+          onError={() => setBroken(true)}
           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
         />
       )}
+      {/* A RAW file nothing could preview is still a photo, shown as one
+          (fix-raw-import-spec.md section 7.3). */}
+      {broken && isRaw(title) && (
+        <span data-testid="raw-no-preview" style={{ fontSize: '0.6rem', color: '#6c757d', lineHeight: 1.1,
+                                                     textAlign: 'center', fontWeight: 600 }}>
+          RAW<br />no preview
+        </span>
+      )}
+      {broken && !isRaw(title) && <CIcon icon={cilImage} style={{ width: 18, height: 18, color: '#c4c8cc' }} />}
       {/* No thumbnail to show - a video whose poster frame has not been made
           yet. The grey box alone reads as "still loading", which it is not. */}
       {!src && <CIcon icon={cilImage} style={{ width: 18, height: 18, color: '#c4c8cc' }} />}
@@ -236,11 +249,12 @@ export const Filmstrip = ({ items, activeId, srcFor, onSelect, activeIndex, onRa
   return (
     <div
       ref={stripRef}
+      className="airlock-filmstrip"
       style={{
         display: 'flex',
         overflowX: 'auto',
         padding: '0 4px',
-        scrollbarWidth: 'thin',
+        // The scrollbar stays visible: Filmstrip.css.
       }}
     >
       {/* The tiles that are not rendered, as width. This is what keeps the

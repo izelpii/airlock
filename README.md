@@ -160,6 +160,7 @@ config is the only place that maps a name to a port.
 | Transcode | http://transcode.airlock.lan:5004 (called directly, not through the gateway) | 5004 |
 | Albums | http://albums.airlock.lan | 5005 |
 | Pets (only if a catalog has pets on) | http://pets.airlock.lan | 5006 |
+| Image vectors for reverse image search (only if a catalog has it on) | http://clip.airlock.lan | 5007 |
 | Album Gallery | https://gallery.airlock.lan · https://&lt;catalog&gt;.airlock.lan/&lt;album&gt; | 3001 |
 | Ollama (on the host) | http://ollama.airlock.lan | 11434 |
 | Gateway health | http://airlock.lan/gateway-health | 80 |
@@ -448,6 +449,7 @@ airlock/
 │   │   └── workflows/            ← Workflow scripts (bind-mounted), lib/, defaults.json
 │   ├── backend-deepface/         ← Face detection and embeddings (+ start-host.sh)
 │   ├── backend-pets/             ← Animal detection and identity
+│   ├── backend-clip/             ← Image vectors for reverse image search
 │   ├── backend-transcode/        ← Video proxies and posters (+ start-host.sh)
 │   ├── backend-geoloc/           ← Place names
 │   ├── backend-vision/           ← Photo descriptions (Ollama)
@@ -494,6 +496,7 @@ The scripts are bind-mounted: editing one needs no image rebuild.
 | Re-rank Matches by Context | `ai_contextual_recognition_workflow.py` | Adjusts scores with events, time and co-appearance; groups unnamed faces |
 | Measure and Match Pets | `pe_identify_pets.py` | Pet embeddings and matches (pets on only) |
 | Group Unnamed Pets | `pe_cluster_pets.py` | Groups animals nobody has named yet (pets on only) |
+| Index Photos for Image Search | `ai_index_images.py` | One image vector (DINOv2) per photo in `embeddings.db`, for Reverse image search (image search on only) |
 
 Tagging a face queues Match Faces by Appearance for the next 3:00
 (`NIGHTLY_LEARNING_AT`, `NIGHTLY_LEARNING_TZ`) rather than straight away; Run on

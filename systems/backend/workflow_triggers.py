@@ -62,6 +62,8 @@ DEPENDS_ON = {
         'ai_auto_detect_faces_workflow.py'},  # pet_detections
     'pe_cluster_pets.py': {
         'pe_identify_pets.py'},               # ai_pet_contents.embedding
+    # Reverse image search measures the 1200 copy, which the import makes.
+    'ai_index_images.py': set(INGEST_SCRIPTS),
 }
 
 
@@ -90,6 +92,8 @@ DEPENDENCY_REASONS = {
     ('pe_cluster_pets.py', 'pe_identify_pets.py'):
         'ai_pet_contents.embedding — there is nothing to group until the crops '
         'are measured',
+    ('ai_index_images.py', 'io_picture_import_workflow.py'):
+        'alternative_versions — the 1200 copy is what is measured; it is made by the import',
     ('ai_face_recognition_workflow.py', 'ai_auto_detect_faces_workflow.py'):
         "face_detections('Automatic') — the faces to score",
     ('ai_face_recognition_workflow.py', 'ai_ingest_manual_faces.py'):
@@ -130,6 +134,9 @@ TRIGGERS = {
         'ai_contextual_recognition_workflow.py',
         'pe_identify_pets.py',
         'pe_cluster_pets.py',
+        # Reverse image search: only registered where it is switched on, so
+        # elsewhere fire() skips it and it costs nothing.
+        'ai_index_images.py',
     ],
     # A human tagged a face. It is a new reference, and nothing downstream knows.
     'face_confirmed': [
@@ -205,6 +212,16 @@ TRIGGERS = {
     'locations_clustered': [
         'ge_resolve_locations.py',
     ],
+    # A photo was rotated, cropped, adjusted or reverted (photo_edits.py), so
+    # its image-search vector was deleted and has to be measured again.
+    'images_changed': [
+        'ai_index_images.py',
+    ],
+    # AI face tags switched on (ai-face-tags-spec.md 4.4): Re-rank's last step
+    # builds them, so it runs now rather than at the next import or tag.
+    'ai_tags_enabled': [
+        'ai_contextual_recognition_workflow.py',
+    ],
 }
 
 # ── Quiet periods ─────────────────────────────────────────────────────────────
@@ -241,6 +258,8 @@ TRIGGER_QUIET_SECONDS = {
     # down the review page naming three groups - and each one would otherwise
     # queue a re-score made stale by the next.
     'pets_changed': int(os.environ.get('QUIET_PETS_CHANGED', '120')),
+    # Editing photos comes in sessions: one re-index after the last edit.
+    'images_changed': int(os.environ.get('QUIET_IMAGES_CHANGED', '300')),
 }
 
 
@@ -315,6 +334,7 @@ TRIGGER_LABELS = {
     'pets_detected': 'animals detected',
     'pets_identified': 'animals measured',
     'pets_changed': 'pets named or changed',
+    'images_changed': 'photos edited',
     'events_changed': 'events rebuilt',
     'locations_changed': 'locations changed',
     'locations_clustered': 'locations clustered',
@@ -326,6 +346,12 @@ TRIGGER_LABELS = {
     # like a hand-started one otherwise, and the user loses the thread between
     # what they stopped and what is now running.
     'resume': 'resumed after a stop',
+    # "Import transfers", started by what arrived in <catalog>/transfers/.
+    'transfer_received': 'an album received',
+    'upload_completed': 'an upload finished',
+    # Reverse image search switched on for the catalog: its first index run.
+    'image_search_enabled': 'image search switched on',
+    'ai_tags_enabled': 'AI tags switched on',
 }
 
 
@@ -375,8 +401,9 @@ def fire(catalog, trigger_name, detail=None, chain_depth=0):
 
     Returns a list of (queue_id, workflow_name, created).
 
-    Chain depth is the cycle guard. ai_contextual_recognition_workflow.py writes
-    face_detections.person_id with source='Auto-Confirmed'; if that could raise
+    Chain depth is the cycle guard. No workflow writes face_detections.person_id
+    any more - AI tags are face_ai_tags rows, built without raising anything
+    (ai-face-tags-spec.md 5.4) - but if one ever did and could raise
     face_confirmed, the chain would re-enqueue itself and run forever.
 
     Three defences, all required:

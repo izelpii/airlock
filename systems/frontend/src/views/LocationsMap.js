@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom';
 import { CContainer, CSpinner, CAlert, CBadge } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
-import { cilCalendar, cilChevronRight } from '@coreui/icons';
+import { cilCalendar, cilChevronRight, cilX } from '@coreui/icons';
 import { MapContainer, TileLayer, CircleMarker, Tooltip, Popup, useMapEvents } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import { locationAPI } from '../services/api';
@@ -36,6 +36,23 @@ const radiusFor = (count, max) => (
 
 const n = (v) => Number(v || 0).toLocaleString();
 
+// How many of a marker's events the panel lists at a time.
+export const EVENTS_PAGE = 20;
+
+const day = (iso) => (iso
+  ? new Date(String(iso).replace(' ', 'T')).toLocaleDateString(undefined,
+    { day: 'numeric', month: 'short', year: 'numeric' })
+  : '');
+
+const PANEL_LINK = {
+  background: 'none', border: 'none', padding: 0, textAlign: 'left',
+  color: '#9ec5fe', cursor: 'pointer', fontSize: '0.8rem', lineHeight: 1.3,
+};
+const PAGER = {
+  background: 'none', border: '1px solid rgba(255,255,255,0.25)', borderRadius: 4,
+  color: 'rgba(255,255,255,0.85)', fontSize: '0.72rem', padding: '1px 8px',
+};
+
 // Same width open or closed, per the brief; only the height and the visibility
 // change.
 const PANEL_WIDTH = 260;
@@ -64,6 +81,13 @@ const LocationsMap = () => {
   // nobody uses. It hides on request, for when the map wants the whole width.
   const [panelOpen, setPanelOpen] = useState(true);
   const timer = useRef(null);
+  // The marker last clicked, and the page of its events the panel lists. A
+  // marker grouping several places has no popup and may never separate however
+  // far you zoom, so this list is how its events are reached.
+  const [selected, setSelected] = useState(null);     // a group from `data`
+  const [picked, setPicked] = useState(null);         // {events, locations, total, offset}
+  const [pickError, setPickError] = useState(null);
+  const [pickLoading, setPickLoading] = useState(false);
 
   const load = useCallback(async (z, from, to) => {
     if (!catalogId) { setLoading(false); return; }
@@ -105,6 +129,34 @@ const LocationsMap = () => {
   }, [load, range?.from, range?.to]);
 
   useEffect(() => () => timer.current && clearTimeout(timer.current), []);
+
+  // New groups (a zoom across a grouping, a new year range) are new markers:
+  // the one that was clicked may no longer exist, so forget it.
+  useEffect(() => { setSelected(null); setPicked(null); }, [data]);
+
+  const loadPicked = useCallback(async (group, offset) => {
+    setPickLoading(true);
+    setPickError(null);
+    try {
+      const res = await locationAPI.mapEvents(catalogId, {
+        cell: group.cell, roundTo: data?.round_to, from: range?.from, to: range?.to,
+        offset, limit: EVENTS_PAGE,
+      });
+      setPicked(res.data);
+    } catch (e) {
+      setPickError(e?.response?.data?.error || 'Could not load the events here.');
+    } finally {
+      setPickLoading(false);
+    }
+  }, [catalogId, data?.round_to, range?.from, range?.to]);
+
+  const pick = useCallback((group) => {
+    if (!group?.cell) return;
+    setSelected(group);
+    setPicked(null);
+    setPanelOpen(true);
+    loadPicked(group, 0);
+  }, [loadPicked]);
 
   const groups = data?.groups || [];
   const busiest = useMemo(
@@ -175,10 +227,11 @@ const LocationsMap = () => {
                 key={`${g.lat.toFixed(5)},${g.lng.toFixed(5)}`}
                 center={[g.lat, g.lng]}
                 radius={radiusFor(g.events, busiest)}
-                pathOptions={{
-                  color: '#1a73e8', fillColor: '#1a73e8',
-                  fillOpacity: 0.45, weight: 1.5,
-                }}
+                pathOptions={selected?.cell && g.cell
+                  && selected.cell[0] === g.cell[0] && selected.cell[1] === g.cell[1]
+                  ? { color: '#e8710a', fillColor: '#e8710a', fillOpacity: 0.6, weight: 2.5 }
+                  : { color: '#1a73e8', fillColor: '#1a73e8', fillOpacity: 0.45, weight: 1.5 }}
+                eventHandlers={{ click: () => pick(g) }}
               >
                 {labelled && (
                   <Tooltip permanent direction="center" className="airlock-count">
@@ -187,7 +240,8 @@ const LocationsMap = () => {
                 )}
                 {/* One location gets a popup you can act on. Several get none:
                     a popup listing seven places is a worse list than the map
-                    already is, so clicking zooms instead. */}
+                    already is. Either way, clicking lists the marker's events
+                    in the panel. */}
                 {g.locations === 1 ? (
                   <Popup>
                     <div style={{ minWidth: 170 }}>
@@ -215,7 +269,7 @@ const LocationsMap = () => {
                   <Tooltip>
                     {n(g.locations)} locations · {n(g.events)} events
                     <div style={{ fontSize: '0.75rem', opacity: 0.8 }}>
-                      zoom in to separate them
+                      click to list them, or zoom in to separate them
                     </div>
                   </Tooltip>
                 )}
@@ -306,8 +360,86 @@ const LocationsMap = () => {
               )}
             </div>
 
-            {/* Deliberately empty. Search and the rest go here, which is why
-                the panel is full height before it needs to be. */}
+            {selected ? (
+              <div data-testid="marker-events"
+                   style={{ borderTop: '1px solid rgba(255,255,255,0.12)', paddingTop: 8 }}>
+                <div className="d-flex justify-content-between align-items-start gap-2">
+                  <strong style={{ fontSize: '0.82rem' }}>
+                    {selected.locations === 1
+                      ? (selected.name || 'Unnamed location')
+                      : `${n(selected.locations)} locations here`}
+                  </strong>
+                  <button onClick={() => { setSelected(null); setPicked(null); }}
+                          title="Close" aria-label="Close"
+                          style={{ ...PAGER, padding: '0 4px', lineHeight: 1 }}>
+                    <CIcon icon={cilX} style={{ width: 11, height: 11 }} />
+                  </button>
+                </div>
+
+                {picked?.locations?.length > 1 && (
+                  <div className="mt-1 d-flex flex-column gap-1">
+                    {picked.locations.map((l) => (
+                      <button key={l.id} style={{ ...PANEL_LINK, color: 'rgba(255,255,255,0.7)' }}
+                              onClick={() => navigate(`/locations/${catalogId}/${l.id}`)}>
+                        {l.name || 'Unnamed location'}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {pickError && <div className="mt-2" style={{ color: '#f1aeb5', fontSize: '0.78rem' }}>{pickError}</div>}
+                {pickLoading && !picked && <CSpinner size="sm" className="mt-2" style={{ color: '#6ea8fe' }} />}
+
+                {picked && (
+                  <>
+                    <div className="mt-2 mb-1" style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.55)' }}>
+                      {picked.total === 0 ? 'No events here.'
+                        : `${n(picked.total)} event${picked.total === 1 ? '' : 's'}, newest first`}
+                    </div>
+                    <div className="d-flex flex-column gap-2">
+                      {picked.events.map((e) => (
+                        <div key={e.id}>
+                          {/* A new tab, so the map - its zoom and this list - stays put. */}
+                          <a style={{ ...PANEL_LINK, textDecoration: 'none' }} data-testid="marker-event"
+                             href={`/events/${catalogId}/${e.id}`}
+                             target="_blank" rel="noopener noreferrer">
+                            {e.name || `Event ${e.id}`}
+                          </a>
+                          <div style={{ fontSize: '0.7rem', color: 'rgba(255,255,255,0.55)' }}>
+                            {day(e.start_time)} · {n(e.files_here)} photo{e.files_here === 1 ? '' : 's'} here
+                            {selected.locations > 1 && e.places?.length ? ` · ${e.places.join(', ')}` : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {picked.total > EVENTS_PAGE && (
+                      <div className="d-flex justify-content-between align-items-center mt-2"
+                           style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.6)' }}>
+                        <button style={PAGER} disabled={pickLoading || picked.offset === 0}
+                                onClick={() => loadPicked(selected, Math.max(0, picked.offset - EVENTS_PAGE))}>
+                          ‹ Newer
+                        </button>
+                        <span>
+                          {n(picked.offset + 1)}–{n(Math.min(picked.offset + EVENTS_PAGE, picked.total))}
+                          {' '}of {n(picked.total)}
+                        </span>
+                        <button style={PAGER} disabled={pickLoading || picked.offset + EVENTS_PAGE >= picked.total}
+                                onClick={() => loadPicked(selected, picked.offset + EVENTS_PAGE)}>
+                          Older ›
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            ) : groups.length > 0 && (
+              <div style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.5)' }}>
+                Click a marker to list its events here.
+              </div>
+            )}
+
+            {/* Search and the rest go below, which is why the panel is full
+                height before it needs to be. */}
             <div style={{ flex: 1 }} />
           </div>
         ) : (

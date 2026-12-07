@@ -48,6 +48,10 @@ spec:
           value: ""
         - name: ALBUM_STATE_DIR
           value: /state
+        # The name Airlock TV shows for this server. start-podman.sh fills in
+        # the machine's name; empty, the TV shows the server's IP instead.
+        - name: AIRLOCK_SERVER_NAME
+          value: ""
 
       volumeMounts:
         - name: catalogs

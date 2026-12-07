@@ -363,9 +363,12 @@ export const faceDetectionAPI = {
 
   // One page of them across every year, or {year} one, oldest first:
   // {photos, total, limit, offset}.
-  getPersonDetectedPhotosPage: (catalogId, personId, { year, limit, offset } = {}) =>
+  // includeAi adds the photos where they have only an AI tag, each marked
+  // tag: 'ai' (ai-face-tags-spec.md 6.1); without it, human tags only.
+  getPersonDetectedPhotosPage: (catalogId, personId, { year, limit, offset, includeAi } = {}) =>
     api.get(`/catalogs/${catalogId}/people/${personId}/detected-photos`,
-            { params: { ...(year ? { year } : {}), limit, offset } }),
+            { params: { ...(year ? { year } : {}), limit, offset,
+                        ...(includeAi ? { include_ai: 1 } : {}) } }),
 
   // Set the profile photo for a person using a catalog file_id
   setProfilePhoto: (catalogId, personId, fileId) => api.put(`/catalogs/${catalogId}/people/${personId}/profile-photo`, { file_id: fileId }),
@@ -484,6 +487,11 @@ export const savedSearchAPI = {
   update: (catalogId, id, body) => api.patch(`/catalogs/${catalogId}/saved-searches/${id}`, body),
   keep: (catalogId, id) => api.patch(`/catalogs/${catalogId}/saved-searches/${id}`, {}),
   remove: (catalogId, id) => api.delete(`/catalogs/${catalogId}/saved-searches/${id}`),
+  // Operations > Make an album: the saved search becomes a regular album and
+  // is removed. Body {name, description}, both optional. 201 {album, summary,
+  // deploy_error}; 422 when none of its files is still in the catalog.
+  toAlbum: (catalogId, id, body) =>
+    api.post(`/catalogs/${catalogId}/saved-searches/${id}/album`, body || {}),
   files: (catalogId, id, params) =>
     api.get(`/catalogs/${catalogId}/saved-searches/${id}/files`, { params }),
   addFiles: (catalogId, id, body) => api.post(`/catalogs/${catalogId}/saved-searches/${id}/files`, body),
@@ -493,6 +501,25 @@ export const savedSearchAPI = {
   fileIds: (catalogId, id) => api.get(`/catalogs/${catalogId}/saved-searches/${id}/files/ids`),
   removeFiles: (catalogId, id, fileIds) =>
     api.delete(`/catalogs/${catalogId}/saved-searches/${id}/files`, { data: { file_ids: fileIds } }),
+};
+
+// Reverse image search (documentation/specs/reverseImageSearch-spec.md section 8).
+export const similarAPI = {
+  status: (catalogId) => api.get(`/catalogs/${catalogId}/similar/status`),
+  byFile: (catalogId, fileId, params = {}, config = {}) =>
+    api.get(`/catalogs/${catalogId}/similar`, { ...config, params: { file_id: fileId, ...params } }),
+  // The app's first multipart request. The instance's default
+  // 'Content-Type: application/json' must not be sent: the browser sets
+  // multipart/form-data WITH its boundary. ReverseImageSearch.test.js checks it.
+  byImage: (catalogId, file, params = {}, config = {}) => {
+    const form = new FormData();
+    form.append('image', file);
+    Object.entries(params).forEach(([k, v]) => { if (v != null) form.append(k, v); });
+    return api.post(`/catalogs/${catalogId}/similar`, form,
+      { ...config, headers: { 'Content-Type': undefined } });
+  },
+  // "Delete the index" beside the switch in the catalog form. Needs editor.
+  deleteIndex: (catalogId) => api.delete(`/catalogs/${catalogId}/similar/index`),
 };
 
 export const peopleCategoryAPI = {
@@ -669,6 +696,16 @@ export const locationAPI = {
     return api.get(`/catalogs/${catalogId}/locations/map`, { params });
   },
 
+  // The events behind one marker, a page at a time: {events, locations, total,
+  // limit, offset}. The marker is named by its grid cell (group.cell) and the
+  // map's round_to, with the same year range as the map.
+  mapEvents: (catalogId, { cell, roundTo, from, to, offset = 0, limit = 20 }) => {
+    const params = { lat: cell[0], lng: cell[1], round_to: roundTo, offset, limit };
+    if (from != null) params.from = from;
+    if (to != null) params.to = to;
+    return api.get(`/catalogs/${catalogId}/locations/map/events`, { params });
+  },
+
   // Nearby points of interest, for naming a location.
   //
   // Through the BACKEND, not straight at backend-geoloc as this used to be.
@@ -713,6 +750,12 @@ export const photoAPI = {
   // Update the date/time of a photo (moves file + cache, updates DB, re-assigns event)
   updateDate: (catalogId, photoId, datetime, timezone) =>
     api.put(`/catalogs/${catalogId}/photos/${photoId}/date`, { datetime, timezone }),
+
+  // Mark files' dates as wrong, or clear the mark (backend date_flags.py). A
+  // RAW+JPG pair or Live Photo is marked as a whole. Answers
+  // {changed, file_ids, invalid}.
+  setDateInvalid: (catalogId, fileIds, invalid) =>
+    api.put(`/catalogs/${catalogId}/photos/date-invalid`, { file_ids: fileIds, invalid }),
 
   // Re-date many files at once (mass-edit-event-photo-dates-spec.md section
   // 5.1). `changes` is [{file_ids, datetime: "YYYY-MM-DDTHH:MM", timezone}],
@@ -808,18 +851,6 @@ export const faceRecognitionAPI = {
   // confirmation can label the whole group.
   getClusters: (catalogId, params) =>
     api.get(`/catalogs/${catalogId}/faces/clusters`, { params }),
-
-  // Faces the model tagged without human review, with the evidence for each.
-  getAutoTags: (catalogId, params) =>
-    api.get(`/catalogs/${catalogId}/auto-tags`, { params }),
-
-  // Undo a whole auto-tagging run.
-  revertAutoTagRun: (catalogId, executionId) =>
-    api.post(`/catalogs/${catalogId}/auto-tags/revert`, { execution_id: executionId }),
-
-  // Undo one auto-tagged face, returning it to the review queue.
-  revertAutoTag: (catalogId, faceId) =>
-    api.delete(`/catalogs/${catalogId}/faces/${faceId}/auto-tag`),
 
   // Assign every member of a cluster to one person in a single call.
   // excludeFaceIds lets the reviewer drop members that clearly do not belong;
@@ -974,6 +1005,30 @@ export const albumAPI = {
 // catalog - which is also why the album picker needs no catalog column.
 // Album transfer over magic-wormhole.
 // See documentation/specs/wormhole-album-transfer-spec.md.
+// Uploads from the browser (upload-spec.md section 10.8). A file goes up in
+// chunks at an offset; the explicit octet-stream type replaces the instance's
+// JSON default, which would otherwise be sent with every chunk.
+export const uploadAPI = {
+  config: (catalogId) => api.get(`/catalogs/${catalogId}/uploads/config`),
+  create: (catalogId, body) => api.post(`/catalogs/${catalogId}/uploads`, body),
+  list: (catalogId, page = 1) => api.get(`/catalogs/${catalogId}/uploads`, { params: { page } }),
+  get: (catalogId, uploadId) => api.get(`/catalogs/${catalogId}/uploads/${uploadId}`),
+  files: (catalogId, uploadId, page = 1, perPage = 50) =>
+    api.get(`/catalogs/${catalogId}/uploads/${uploadId}/files`,
+            { params: { page, per_page: perPage } }),
+  chunk: (catalogId, uploadId, fileId, offset, blob, onUploadProgress, signal) =>
+    api.put(`/catalogs/${catalogId}/uploads/${uploadId}/files/${fileId}/chunk`, blob, {
+      params: { offset },
+      headers: { 'Content-Type': 'application/octet-stream' },
+      onUploadProgress,
+      signal,
+    }),
+  failFile: (catalogId, uploadId, fileId, error) =>
+    api.post(`/catalogs/${catalogId}/uploads/${uploadId}/files/${fileId}/fail`, { error }),
+  complete: (catalogId, uploadId) => api.post(`/catalogs/${catalogId}/uploads/${uploadId}/complete`),
+  cancel: (catalogId, uploadId) => api.post(`/catalogs/${catalogId}/uploads/${uploadId}/cancel`),
+};
+
 export const transferAPI = {
   start: (catalogId, albumId) =>
     api.post(`/catalogs/${catalogId}/albums/${albumId}/transfer`),
@@ -1006,6 +1061,42 @@ export const transferAPI = {
       { ttl_hours: ttlHours, ...(transferIds ? { transfer_ids: transferIds } : {}) }),
   cancelBatch: (catalogId, batchId) =>
     api.post(`/catalogs/${catalogId}/transfer-batches/${batchId}/cancel`),
+};
+
+// Sending an album to another catalog on this installation, and comparing two
+// catalogs (documentation/specs/catalog-transfer-spec.md section 11). Owner of
+// both catalogs, for every call.
+export const catalogTransferAPI = {
+  targets: (catalogId) => api.get(`/catalogs/${catalogId}/transfer-targets`),
+  preview: (catalogId, albumId, targetCatalogId, mode, confirmPublished = false) =>
+    api.get(`/catalogs/${catalogId}/albums/${albumId}/send-to-catalog/preview`, {
+      params: { target_catalog_id: targetCatalogId, mode,
+                ...(confirmPublished ? { confirm_published: 1 } : {}) },
+    }),
+  send: (catalogId, albumId, targetCatalogId, mode, confirmPublished = false) =>
+    api.post(`/catalogs/${catalogId}/albums/${albumId}/send-to-catalog`,
+      { target_catalog_id: targetCatalogId, mode, confirm_published: confirmPublished }),
+  list: (catalogId, direction = 'all') =>
+    api.get(`/catalogs/${catalogId}/catalog-transfers`, { params: { direction } }),
+  get: (catalogId, transferId) =>
+    api.get(`/catalogs/${catalogId}/catalog-transfers/${transferId}`),
+  cancel: (catalogId, transferId) =>
+    api.post(`/catalogs/${catalogId}/catalog-transfers/${transferId}/cancel`),
+  retry: (catalogId, transferId) =>
+    api.post(`/catalogs/${catalogId}/catalog-transfers/${transferId}/retry`),
+  moved: (catalogId, q = '', offset = 0, limit = 50) =>
+    api.get(`/catalogs/${catalogId}/moved-assets`, { params: { q, offset, limit } }),
+  forgetMoved: (catalogId, rowId) =>
+    api.delete(`/catalogs/${catalogId}/moved-assets/${rowId}`),
+  comparePreview: (catalogId, otherCatalogId) =>
+    api.get(`/catalogs/${catalogId}/compare/preview`,
+      { params: { other_catalog_id: otherCatalogId } }),
+  compare: (catalogId, otherCatalogId, albums, nearDuplicates) =>
+    api.post(`/catalogs/${catalogId}/compare`, {
+      other_catalog_id: otherCatalogId, albums, near_duplicates: nearDuplicates,
+    }),
+  getCompare: (catalogId, compareId) =>
+    api.get(`/catalogs/${catalogId}/compare/${compareId}`),
 };
 
 export const deploymentAPI = {
@@ -1087,3 +1178,44 @@ export const publishServerAPI = {
 };
 
 export default api;
+
+// ─── AI face tags (ai-face-tags-spec.md) ──────────────────────────────────────
+// The model's best guesses, kept apart from human tags. Accepting one is a
+// human tag (the same path as tagging by hand); rejecting one lasts.
+// Similar people (similar-people-spec.md): a second look at faces that could
+// be either of two people.
+export const similarPeopleAPI = {
+  pairs: (catalogId) => api.get(`/catalogs/${catalogId}/similar-people/pairs`),
+  // { a, b, kind: 'tagged' | 'unnamed', skipped, limit, offset }
+  list: (catalogId, { a, b, kind, skipped, limit, offset } = {}) =>
+    api.get(`/catalogs/${catalogId}/similar-people`, { params: {
+      a, b, kind, ...(skipped ? { skipped: 1 } : {}), limit, offset } }),
+  references: (catalogId, a, b) =>
+    api.get(`/catalogs/${catalogId}/similar-people/references`, { params: { a, b } }),
+  // { face_id, a, b, verdict: 'person' | 'neither' | 'unsure', person_id, face_was }
+  answer: (catalogId, body) => api.post(`/catalogs/${catalogId}/similar-people/answer`, body),
+  // faces: [{ face_id, face_was }]
+  answerBulk: (catalogId, a, b, personId, faces) =>
+    api.post(`/catalogs/${catalogId}/similar-people/answer-bulk`,
+             { a, b, person_id: personId, verdict: 'person', faces }),
+};
+
+export const aiTagAPI = {
+  summary: (catalogId) => api.get(`/catalogs/${catalogId}/ai-tags/summary`),
+  // { personId, order: 'confidence' | 'random', unreviewed, limit, offset }
+  list: (catalogId, { personId, order, unreviewed, limit, offset } = {}) =>
+    api.get(`/catalogs/${catalogId}/ai-tags`, { params: {
+      ...(personId ? { person_id: personId } : {}),
+      ...(order ? { order } : {}),
+      ...(unreviewed ? { unreviewed: 1 } : {}),
+      limit, offset } }),
+  reviewStats: (catalogId) => api.get(`/catalogs/${catalogId}/ai-tags/review-stats`),
+  accept: (catalogId, faceId, personId, review = false) =>
+    api.post(`/catalogs/${catalogId}/faces/${faceId}/ai-tag/accept`, { person_id: personId, review }),
+  reject: (catalogId, faceId, personId, review = false) =>
+    api.post(`/catalogs/${catalogId}/faces/${faceId}/ai-tag/reject`, { person_id: personId, review }),
+  unsure: (catalogId, faceId) =>
+    api.post(`/catalogs/${catalogId}/faces/${faceId}/ai-tag/unsure`),
+  acceptBulk: (catalogId, personId, faceIds) =>
+    api.post(`/catalogs/${catalogId}/faces/ai-tag/accept-bulk`, { person_id: personId, face_ids: faceIds }),
+};

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -426,16 +427,63 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
     base_bytes = {'total': 0}
     last_flush = [0.0]
 
+    # ── Writes that never stop the reading ──
+    # Another workflow can hold the catalog's write lock for minutes (Match
+    # Faces' deduplication did). A write that raised here used to end this
+    # thread; nothing then read the runner's output, its pipe filled and the
+    # transfer froze. So a write that meets the lock waits in `row_pending` /
+    # `file_pending` and goes with the next one, on a connection that gives up
+    # after a second rather than holding the reading up. The bar lags; the
+    # transfer keeps moving.
+    row_pending = {}
+    file_pending = {}                     # sha -> fields, merged
+    warned = [0.0]
+
+    def drain():
+        """Write what is waiting. False if the catalog is busy; it stays queued."""
+        if not row_pending and not file_pending:
+            return True
+        conn = catalog_db.get_connection()
+        try:
+            conn.execute(f'PRAGMA busy_timeout = {int(WRITE_WAIT * 1000)}')
+            if row_pending:
+                fields = dict(row_pending,
+                              updated_at=datetime.now().isoformat(' ', 'seconds'))
+                conn.execute(f'UPDATE wormhole_transfers SET '
+                             f'{", ".join(f"{k} = ?" for k in fields)} WHERE id = ?',
+                             list(fields.values()) + [transfer_id])
+            for sha, fields in file_pending.items():
+                conn.execute(f'UPDATE wormhole_transfer_files SET '
+                             f'{", ".join(f"{k} = ?" for k in fields)} '
+                             f'WHERE transfer_id = ? AND sha256 = ?',
+                             list(fields.values()) + [transfer_id, sha])
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if not _is_locked(exc):
+                raise
+            conn.rollback()
+            if time.time() - warned[0] > BUSY_LOG_INTERVAL:
+                warned[0] = time.time()
+                print(f'[wormhole {transfer_id}] the catalog is busy; the transfer '
+                      f'continues and its progress is recorded when it frees '
+                      f'({len(file_pending)} file update(s) waiting)', flush=True)
+            return False
+        finally:
+            conn.close()
+        row_pending.clear()
+        file_pending.clear()
+        return True
+
     def flush(force=False):
         now = time.time()
         if not force and now - last_flush[0] < FLUSH_INTERVAL:
             return
         last_flush[0] = now
-        update(catalog_db, transfer_id,
-               done_files=state['done_files'],
-               done_bytes=state['done_bytes'] + base_bytes['total'],
-               skipped_bytes=state['skipped_bytes'],
-               status=state['status'])
+        row_pending.update(done_files=state['done_files'],
+                           done_bytes=state['done_bytes'] + base_bytes['total'],
+                           skipped_bytes=state['skipped_bytes'],
+                           status=state['status'])
+        drain()
         _emit(emit, 'transfer_progress', {
             'transfer_id': transfer_id,
             'status': state['status'],
@@ -446,18 +494,9 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
         })
 
     def set_file(sha, **fields):
-        if not fields:
-            return
-        sets = ', '.join(f'{k} = ?' for k in fields)
-        conn = catalog_db.get_connection()
-        try:
-            conn.execute(
-                f'UPDATE wormhole_transfer_files SET {sets} '
-                f'WHERE transfer_id = ? AND sha256 = ?',
-                list(fields.values()) + [transfer_id, sha])
-            conn.commit()
-        finally:
-            conn.close()
+        if fields:
+            file_pending.setdefault(sha, {}).update(fields)
+            drain()
 
     error_message = None
     incomplete = [None]
@@ -479,8 +518,8 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
             name = ev.get('event')
 
             if name == 'code':
-                update(catalog_db, transfer_id, wormhole_code=ev['code'],
-                       status='waiting_peer')
+                row_pending.update(wormhole_code=ev['code'], status='waiting_peer')
+                drain()
                 _emit(emit, 'transfer_progress', {
                     'transfer_id': transfer_id, 'status': 'waiting_peer',
                     'code': ev['code']})
@@ -492,7 +531,10 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
             elif name == 'manifest':
                 # Receiving side: the file list only exists once the peer sends
                 # it, so the rows are created here rather than at start.
-                _receive_manifest(catalog_db, transfer_id, ev)
+                # The file rows must exist before any file's status can land
+                # on them: this one waits for the lock, however long.
+                _until_written(transfer_id,
+                               lambda: _receive_manifest(catalog_db, transfer_id, ev))
                 _emit(emit, 'transfer_files_ready', {'transfer_id': transfer_id})
 
             elif name == 'file_start':
@@ -575,6 +617,11 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
         proc.wait()
     except Exception as exc:                       # pragma: no cover
         error_message = str(exc)
+        # Nothing will read the runner from here on: left running it would
+        # freeze on a full pipe with the transfer shown as moving.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     finally:
         if manifest_path and os.path.exists(manifest_path):
             try:
@@ -594,8 +641,11 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
         error_message = error_message or f'runner exited {proc.returncode}'
     else:
         final = 'completed'
-    update(catalog_db, transfer_id, status=final, error_message=error_message,
-           completed_at=datetime.now().isoformat(' ', 'seconds'))
+    # The final status MUST land, or the row says "transferring" for ever. The
+    # runner has exited, so waiting for the lock holds nothing up.
+    row_pending.update(status=final, error_message=error_message,
+                       completed_at=datetime.now().isoformat(' ', 'seconds'))
+    _until_written(transfer_id, drain)
     _emit(emit, 'transfer_done', {'transfer_id': transfer_id,
                                   'status': final, 'error': error_message})
     if final == 'completed' and on_completed is not None:
@@ -604,6 +654,38 @@ def _watch(catalog_db, transfer_id, proc, emit, manifest_path, on_completed=None
         except Exception as exc:                   # pragma: no cover
             print(f'[wormhole {transfer_id}] after-completion step failed: {exc}',
                   flush=True)
+
+
+# How long one of the watcher's writes waits for the catalog's lock before it
+# is queued for the next event instead (seconds), how often "busy" is logged,
+# and how long between attempts at a write that must land.
+WRITE_WAIT = 1
+BUSY_LOG_INTERVAL = 30
+RETRY_PAUSE = 5
+
+
+def _is_locked(exc):
+    return 'locked' in str(exc) or 'busy' in str(exc)
+
+
+def _until_written(transfer_id, write):
+    """
+    Call write() until it lands: a False return or a locked catalog means try
+    again. For the writes a transfer cannot do without.
+    """
+    said = 0.0
+    while True:
+        try:
+            if write() is not False:
+                return
+        except sqlite3.OperationalError as exc:
+            if not _is_locked(exc):
+                raise
+        if time.time() - said > BUSY_LOG_INTERVAL:
+            said = time.time()
+            print(f'[wormhole {transfer_id}] the catalog is busy; waiting to record '
+                  f'the transfer', flush=True)
+        time.sleep(RETRY_PAUSE)
 
 
 def _receive_manifest(catalog_db, transfer_id, ev):

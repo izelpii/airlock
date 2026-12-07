@@ -286,6 +286,61 @@ def test_an_interrupted_full_build_starts_again(cat, monkeypatch):
     assert cat.drain() == _expected(cat.conn)
 
 
+def _ranges_walked(cat, monkeypatch, seconds_per_range):
+    """The (lo, hi) of each range a full build walks, with every range taking
+    `seconds_per_range` on a fake clock."""
+    now = {'t': 0.0}
+    walked = []
+    real = fbm._recompute
+
+    def timed(conn, faces, params):
+        walked.append(params)
+        now['t'] += seconds_per_range
+        real(conn, faces, params)
+    monkeypatch.setattr(fbm, '_recompute', timed)
+    monkeypatch.setattr(fbm, '_clock', lambda: now['t'])
+    cat.conn.execute('INSERT INTO face_best_match_dirty VALUES (?)', (fbm.FULL_REBUILD,))
+    cat.conn.commit()
+    assert cat.drain() == _expected(cat.conn)
+    return walked
+
+
+def test_a_slow_range_halves_the_next_so_others_can_write(cat, monkeypatch):
+    """v6.16.2: on `family` a 20,000-id range held the write lock ~50 s, and
+    naming a face in Identify people waited out its 30 s and failed. A range
+    over TXN_TARGET halves the next, down to RANGE_MIN."""
+    cat.people(1)
+    for _ in range(40):
+        cat.face({1: cat.rng.random()})
+    monkeypatch.setattr(fbm, 'RANGE', 400)
+    monkeypatch.setattr(fbm, 'RANGE_MIN', 100)
+    walked = _ranges_walked(cat, monkeypatch, fbm.TXN_TARGET * 3)
+    sizes = [hi - lo + 1 for lo, hi in walked]
+    assert sizes[:4] == [400, 200, 100, 100]
+
+
+def test_a_quick_range_doubles_the_next(cat, monkeypatch):
+    cat.people(1)
+    for _ in range(40):
+        cat.face({1: cat.rng.random()})
+    monkeypatch.setattr(fbm, 'RANGE', 100)
+    monkeypatch.setattr(fbm, 'RANGE_MAX', 400)
+    walked = _ranges_walked(cat, monkeypatch, 0.0)
+    sizes = [hi - lo + 1 for lo, hi in walked]
+    assert sizes[:4] == [100, 200, 400, 400]
+
+
+def test_a_face_request_held_up_by_the_catalog_says_busy(app_module):
+    """A face named while the catalog is held answers 503 with words the page
+    can show, not a bare 500."""
+    locked = sqlite3.OperationalError('database is locked')
+    with app_module.app.test_request_context('/api/catalogs/1/faces/5/tag', method='PUT'):
+        body, status = app_module._catalog_busy(locked)
+    assert status == 503
+    assert body.get_json()['code'] == 'catalog_busy'
+    assert 'Try again' in body.get_json()['error']
+
+
 # ── who drains ───────────────────────────────────────────────────────────────
 
 def test_a_request_drains_a_small_backlog_itself(cat):

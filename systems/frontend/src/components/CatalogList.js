@@ -12,22 +12,28 @@ import {
   CFormInput,
   CFormTextarea,
   CFormSelect,
+  CFormSwitch,
   CBadge,
   CAlert,
   CTabContent,
   CTabPane,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
-import { cilPencil, cilTrash, cilPlus, cilX, cilSave, cilCheck, cilShare } from '@coreui/icons';
+import { cilPencil, cilTrash, cilPlus, cilX, cilSave, cilCheck, cilShare, cilCopy } from '@coreui/icons';
 import { catalogAPI, storageRouteAPI } from '../services/api';
 import StorageRouteCards from './StorageRouteCards';
 import BackupCards from './BackupCards';
+import UploadTab from './UploadTab';
 import { useCatalog } from '../context/CatalogContext';
 import CatalogSharePanel from './CatalogSharePanel';
-import CardBand, { CARD_TOP_CORNERS } from './CardBand';
+import { AI_TAG_MODES, AI_TAGS_HELP } from '../utils/aiTags';
+import {
+  CardHead, StatusPill, CARD_KIND_ACCENT, cardChromeStyle, cardLabelStyle,
+} from './CardChrome';
 
-// Catalog card decorators live in public/theme2/: cardDeco1..20.png, each with a
-// cardDeco<n>bw.png twin. The backend assigns one per catalog and stores it as
+// Catalog card decorators are names, theme2/cardDeco1..20 (each with a "bw"
+// twin). The cards no longer draw them - every catalog card has the catalog
+// colour (CardChrome.js) - but the backend still assigns one per catalog and stores it as
 // "<theme>/cardDeco<n>"; a catalog served before it had one falls back to a
 // pick derived from its id, so the card never loses its strip.
 const DECORATOR_FALLBACK_THEME = 'theme2';
@@ -36,6 +42,9 @@ export const catalogDecorator = (catalog) => (
   catalog?.decorator
   || `${DECORATOR_FALLBACK_THEME}/cardDeco${((Number(catalog?.id) || 1) - 1) % DECORATOR_FALLBACK_COUNT + 1}`
 );
+
+// The open catalog's tabs, in order (upload-spec.md section 10.1).
+export const CATALOG_TABS = [['routes', 'Storage routes'], ['upload', 'Upload'], ['backup', 'Backup']];
 
 // Routes that do not require a catalog — navigating to them when closing is fine
 const CATALOG_FREE_ROUTES = ['/catalogs', '/admin', '/settings'];
@@ -125,6 +134,12 @@ const CatalogList = ({ onEdit, onCreate }) => {
       target_directory: catalog.target_directory || '',
       file_strategy: catalog.file_strategy || 'local',
       similarity_metric: catalog.similarity_metric || 'cosine',
+      // The switches the New catalog form has. Without them here an existing
+      // catalog could never turn reverse image search on: this card is the
+      // only edit the Catalogs page offers.
+      pets_enabled: !!catalog.pets_enabled,
+      image_search_enabled: !!catalog.image_search_enabled,
+      ai_tags_mode: catalog.ai_tags_mode || 'off',
     });
     setSaveError(null);
     setFlipMode('edit');
@@ -159,6 +174,12 @@ const CatalogList = ({ onEdit, onCreate }) => {
     setSaveError(null);
     try {
       await catalogAPI.update(catalogId, editFormData);
+      // The open catalog is held by the context: carry the edit into it, or the
+      // pages keep the old switches (no "Find similar" on Photos) until the
+      // catalog is opened again.
+      if (activeCatalog?.id === catalogId) {
+        setActiveCatalog({ ...activeCatalog, ...editFormData });
+      }
       // Flip the card back first
       closeEditCard();
       // Then reload the catalogs to show updated data
@@ -188,20 +209,29 @@ const CatalogList = ({ onEdit, onCreate }) => {
   // is "everything else you could open".
   const openCatalog = catalogs.find((c) => c.id === activeCatalog?.id) || null;
   const closedCatalogs = catalogs.filter((c) => c.id !== activeCatalog?.id);
-  // The open catalog's right-hand column: Storage routes, and Backup (to come).
-  // /catalogs?tab=backup opens on the Backup tab (the Dashboard's Backups card links there).
-  const [catalogTab, setCatalogTab] = useState(
-    () => (new URLSearchParams(window.location.search).get('tab') === 'backup' ? 'backup' : 'routes'));
+  // The open catalog's right-hand column: Storage routes, Upload and Backup.
+  // The tab FOLLOWS THE URL: /catalogs?tab=backup (the Dashboard's Backups
+  // card) and /catalogs?tab=upload (the top menu's Upload link) open their
+  // tab even when this page is already showing - read once on mount, the top
+  // menu's link did nothing from here (upload-spec.md section 10.1).
+  const tabFromSearch = (search) => {
+    const t = new URLSearchParams(search).get('tab');
+    return CATALOG_TABS.some(([key]) => key === t) ? t : 'routes';
+  };
+  const [catalogTab, setCatalogTabState] = useState(() => tabFromSearch(location.search));
+  useEffect(() => { setCatalogTabState(tabFromSearch(location.search)); }, [location.search]);
+  const setCatalogTab = (key) => {
+    setCatalogTabState(key);
+    navigate({ search: key === 'routes' ? '' : `?tab=${key}` }, { replace: true });
+  };
 
   // One catalog card. Extracted from the grid so the SAME card can be drawn
   // in either row: the open catalog on its own row beside its storage routes,
   // and every closed catalog together below.
   const renderCatalogCard = (catalog) => {
-          // The strip across the top: the decorator picked for this catalog
-          // when it was created ("theme2/cardDeco7"), in colour while open and
-          // in its black-and-white twin while closed.
+          // The strip along the top (CardChrome): the catalog colour while
+          // open, grey while closed.
           const isOpen = activeCatalog?.id === catalog.id;
-          const topImage = `${catalogDecorator(catalog)}${isOpen ? '' : 'bw'}.png`;
           const strategyBadge = getStrategyBadge(catalog.file_strategy);
           const isFlipped = flippedCatalogId === catalog.id;
 
@@ -222,32 +252,28 @@ const CatalogList = ({ onEdit, onCreate }) => {
             return (
               <CCol key={catalog.id} xs="auto">
                 <CCard
-                  className="shadow-sm"
                   style={{
                     // One width for every catalog card, open or closed, and
                     // for the deployment cards (Deployments.js).
                     width: '360px',
-                    // Half of the open card's 600px.
-                    height: '300px',
+                    // Name, owner and Open: no more is needed to choose one.
+                    height: '190px',
                     display: 'flex',
                     flexDirection: 'column',
-                    overflow: 'hidden',
-                    ...CARD_TOP_CORNERS,
+                    ...cardChromeStyle('catalog', { muted: true }),
                   }}
                 >
-                  <CardBand image={topImage} label="catalog" />
-                  <CCardHeader style={{ minHeight: '64px' }}>
-                    <div className="overflow-hidden">
-                      <div className="fw-semibold text-truncate">{catalog.name}</div>
-                      <small className="text-muted d-block text-truncate">
-                        {catalog.owner || 'No owner'}
-                      </small>
-                    </div>
-                  </CCardHeader>
+                  <CardHead
+                    kind="catalog"
+                    muted
+                    title={catalog.name}
+                    meta={<span className="text-truncate">{catalog.owner || 'No owner'}</span>}
+                  />
                   <CCardBody className="d-flex flex-column justify-content-end">
-                    <div className="d-flex justify-content-end">
+                    <div className="d-flex justify-content-end card-compact-actions">
                       <CButton
                         color="primary"
+                        variant="outline"
                         size="sm"
                         onClick={() => setActiveCatalog(catalog)}
                       >
@@ -288,28 +314,20 @@ const CatalogList = ({ onEdit, onCreate }) => {
                     WebkitBackfaceVisibility: 'hidden',
                   }}>
                     <CCard
-                      className="shadow-sm"
                       style={{
                         width: '100%',
                         height: '100%',
                         display: 'flex',
                         flexDirection: 'column',
-                        overflow: 'hidden',
-                        ...CARD_TOP_CORNERS,
+                        ...cardChromeStyle('catalog'),
                       }}
                     >
-                      <CardBand image={topImage} label="catalog" />
-                      <CCardHeader
-                        className="d-flex justify-content-between align-items-start"
-                        style={{ minHeight: '64px' }}
-                      >
-                        <div className="me-3 overflow-hidden">
-                          <div className="fw-semibold text-truncate">{catalog.name}</div>
-                          <small className="text-muted d-block text-truncate">
-                            {catalog.owner || 'No owner'}
-                          </small>
-                        </div>
-                        <div className="d-flex flex-shrink-0 gap-1">
+                      <CardHead
+                        kind="catalog"
+                        title={catalog.name}
+                        meta={<span className="text-truncate">{catalog.owner || 'No owner'}</span>}
+                        actions={(
+                          <>
                           <CButton
                             color="danger"
                             variant="ghost"
@@ -348,30 +366,31 @@ const CatalogList = ({ onEdit, onCreate }) => {
                           >
                             <CIcon icon={cilPencil} />
                           </CButton>
-                        </div>
-                      </CCardHeader>
-
-                      <CCardBody className="d-flex flex-column" style={{ flex: 1, overflow: 'auto' }}>
+                        </>
+                        )}
+                      />
+                      <CCardBody className="d-flex flex-column border-top"
+                                 style={{ flex: 1, overflow: 'auto', padding: '10px 12px 12px 16px' }}>
                         <div className="flex-grow-1 mb-3">
                           <div className="mb-3">
-                            <CFormLabel className="small fw-semibold mb-1">Storage Strategy</CFormLabel>
+                            <div style={cardLabelStyle}>Storage Strategy</div>
                             <div>
-                              <CBadge color={strategyBadge.color}>{strategyBadge.label}</CBadge>
+                              <StatusPill>{strategyBadge.label}</StatusPill>
                               {/* The two kinds of catalog behave differently
                                   enough — one owns its files, one does not —
                                   to be tellable apart at a glance. */}
                               {catalog.ingest_mode === 'reference' && (
-                                <CBadge color="info" className="ms-1">indexed in place</CBadge>
+                                <span className="ms-1"><StatusPill colour={CARD_KIND_ACCENT.catalog}>indexed in place</StatusPill></span>
                               )}
                               {catalog.ingest_mode === 'move' && (
-                                <CBadge color="warning" className="ms-1">moves files in</CBadge>
+                                <span className="ms-1"><StatusPill colour="#b07d00" border="#f0c36d">moves files in</StatusPill></span>
                               )}
                             </div>
                           </div>
 
                           {catalog.ingest_mode === 'reference' && (
                             <div className="mb-3">
-                              <CFormLabel className="small fw-semibold mb-1">Source Folder</CFormLabel>
+                              <div style={cardLabelStyle}>Source Folder</div>
                               <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#6c757d', wordBreak: 'break-all' }}>
                                 {catalog.source_root || <em>not set on this machine</em>}
                               </div>
@@ -379,23 +398,21 @@ const CatalogList = ({ onEdit, onCreate }) => {
                           )}
 
                           <div className="mb-3">
-                            <CFormLabel className="small fw-semibold mb-1">Similarity Metric</CFormLabel>
-                            <div style={{ fontSize: '0.875rem', color: '#495057' }}>
+                            <div style={cardLabelStyle}>Similarity Metric</div>
+                            <div style={{ fontSize: '0.8rem', color: '#6c757d' }}>
                               {catalog.similarity_metric === 'contextual' ? 'Contextual' : 'Cosine'}
                             </div>
                           </div>
 
                           <div className="mb-3">
-                            <CFormLabel className="small fw-semibold mb-1">Description</CFormLabel>
-                            <div style={{ fontSize: '0.875rem', color: '#495057' }}>
+                            <div style={cardLabelStyle}>Description</div>
+                            <div style={{ fontSize: '0.8rem', color: '#6c757d' }}>
                               {catalog.description || 'No description'}
                             </div>
                           </div>
 
                           <div className="mb-3">
-                            <CFormLabel className="small fw-semibold mb-1">
-                              {catalog.ingest_mode === 'reference' ? 'Catalog Folder' : 'Target Directory'}
-                            </CFormLabel>
+                            <div style={cardLabelStyle}>{catalog.ingest_mode === 'reference' ? 'Catalog Folder' : 'Target Directory'}</div>
                             <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#6c757d', wordBreak: 'break-all' }}>
                               {catalog.target_directory}
                             </div>
@@ -414,9 +431,7 @@ const CatalogList = ({ onEdit, onCreate }) => {
                               folder is not mounted right now" look identical
                               from the workflow side. */}
                           <div className="mb-0">
-                            <CFormLabel className="small fw-semibold mb-1">
-                              Storage Routes
-                            </CFormLabel>
+                            <div style={cardLabelStyle}>Storage Routes</div>
                             {(routesByCatalog[catalog.id] || []).length === 0 ? (
                               <div style={{ fontSize: '0.8rem', color: '#adb5bd' }}>
                                 <em>None yet</em>
@@ -446,7 +461,23 @@ const CatalogList = ({ onEdit, onCreate }) => {
                           </div>
                         </div>
 
-                        <div className="pt-3 mt-auto d-flex justify-content-end">
+                        <div className="pt-3 mt-auto d-flex justify-content-end gap-2 card-compact-actions">
+                          {/* Compare the open catalog with another one you own
+                              (catalog-transfer-spec.md section 12). Owner only,
+                              like every catalog transfer action. */}
+                          {activeCatalog?.id === catalog.id
+                            && (!catalog.role || catalog.role === 'owner') && (
+                            <CButton
+                              color="secondary"
+                              variant="outline"
+                              size="sm"
+                              title="Find the photos another catalog already has, and put them in albums"
+                              onClick={() => navigate('/catalogs/compare')}
+                            >
+                              <CIcon icon={cilCopy} className="me-2" />
+                              Compare with another catalog
+                            </CButton>
+                          )}
                           {activeCatalog?.id === catalog.id && (
                             <CButton
                               color="secondary"
@@ -488,17 +519,16 @@ const CatalogList = ({ onEdit, onCreate }) => {
                     WebkitBackfaceVisibility: 'hidden',
                     transform: 'rotateY(180deg)',
                   }}>
-                    <CCard className="h-100 shadow-sm border-primary" style={CARD_TOP_CORNERS}>
-                      <CCardHeader className="bg-primary text-white d-flex justify-content-between align-items-center py-2"
-                                   style={CARD_TOP_CORNERS}>
-                        <strong style={{ fontSize: '0.9rem' }}>
+                    <CCard className="h-100" style={cardChromeStyle('catalog')}>
+                      <CCardHeader className="bg-white d-flex justify-content-between align-items-center py-2">
+                        <strong style={{ fontSize: '0.95rem', color: '#212529' }}>
                           {isFlipped && flipMode === 'share' ? 'Share Catalog'
                             : 'Edit Catalog'}
                         </strong>
                         <CButton
                           color="link"
                           size="sm"
-                          className="p-0 text-white"
+                          className="p-0 text-secondary"
                           onClick={closeEditCard}
                         >
                           <CIcon icon={cilX} />
@@ -592,6 +622,47 @@ const CatalogList = ({ onEdit, onCreate }) => {
                               placeholder="/path/to/directory"
                               style={{ fontFamily: 'monospace', fontSize: '0.75rem' }}
                             />
+                          </div>
+                          <div className="mb-2">
+                            <CFormLabel style={{ fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.5px', color: '#999', marginBottom: 2 }}>Recognition</CFormLabel>
+                            <CFormSwitch
+                              id={`pets_enabled_${catalog.id}`}
+                              label="Look for animals (pets)"
+                              checked={isFlipped ? !!editFormData.pets_enabled : false}
+                              onChange={(e) => setEditFormData((prev) => ({ ...prev, pets_enabled: e.target.checked }))}
+                            />
+                            <CFormSwitch
+                              id={`image_search_enabled_${catalog.id}`}
+                              label="Reverse image search"
+                              title="Index every photo so you can find photos that look like a picture. About a night per 300,000 photos."
+                              checked={isFlipped ? !!editFormData.image_search_enabled : false}
+                              onChange={(e) => setEditFormData((prev) => ({ ...prev, image_search_enabled: e.target.checked }))}
+                            />
+                            {isFlipped && editFormData.image_search_enabled && !catalog.image_search_enabled && (
+                              <small className="text-muted d-block" style={{ fontSize: '0.7rem' }}>
+                                Saving queues the indexing: about a night per 300,000 photos.
+                              </small>
+                            )}
+                            {/* ai-face-tags-spec.md 9.5 */}
+                            <div className="mt-2">
+                              <CFormLabel htmlFor={`ai_tags_mode_${catalog.id}`}
+                                          style={{ fontSize: '0.78rem', marginBottom: 2 }}>
+                                AI face tags
+                              </CFormLabel>
+                              <CFormSelect
+                                size="sm"
+                                id={`ai_tags_mode_${catalog.id}`}
+                                value={isFlipped ? (editFormData.ai_tags_mode || 'off') : 'off'}
+                                onChange={(e) => setEditFormData((prev) => ({ ...prev, ai_tags_mode: e.target.value }))}
+                              >
+                                {AI_TAG_MODES.map(([value, text]) => (
+                                  <option key={value} value={value}>{text}</option>
+                                ))}
+                              </CFormSelect>
+                              <small className="text-muted d-block" style={{ fontSize: '0.7rem' }}>
+                                {AI_TAGS_HELP}
+                              </small>
+                            </div>
                           </div>
                         </div>
                         <div className="d-flex gap-2 mt-2 pt-2 border-top">
@@ -705,7 +776,7 @@ const CatalogList = ({ onEdit, onCreate }) => {
                 <div className="bg-white rounded" style={{ border: '1px solid #dee2e6' }}>
                   <div role="tablist" className="d-flex px-3"
                        style={{ borderBottom: '1px solid #dee2e6' }}>
-                    {[['routes', 'Storage routes'], ['backup', 'Backup']].map(([key, label]) => {
+                    {CATALOG_TABS.map(([key, label]) => {
                       const on = catalogTab === key;
                       return (
                         <button key={key} type="button" role="tab" aria-selected={on}
@@ -740,6 +811,17 @@ const CatalogList = ({ onEdit, onCreate }) => {
                       onChanged={loadCatalogs}
                       inColumn={false}
                     />
+                  </CTabPane>
+                  <CTabPane role="tabpanel" visible={catalogTab === 'upload'}>
+                    {/* Mounted only once opened: it subscribes and polls. The
+                        upload itself runs in services/uploader.js, so leaving
+                        the tab does not stop it. */}
+                    {catalogTab === 'upload' && (
+                      <UploadTab
+                        catalogId={openCatalog.id}
+                        canUpload={openCatalog.role !== 'viewer'}
+                      />
+                    )}
                   </CTabPane>
                   <CTabPane role="tabpanel" visible={catalogTab === 'backup'}>
                     {/* Mounted only once opened: it polls while a backup runs. */}

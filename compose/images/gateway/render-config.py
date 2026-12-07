@@ -39,6 +39,7 @@ SERVICES = {
     'airlock_vision': 'vision',
     'airlock_albums': 'albums',
     'airlock_pets': 'pets',
+    'airlock_clip': 'clip',
 }
 # Ollama is outside the stack by default (on the host), so its address is
 # decided when the container starts: 16-airlock-ollama.envsh.

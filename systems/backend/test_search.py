@@ -119,6 +119,36 @@ def test_dates(library):
     assert _ids(_search(library, **{'from': '2019-12-31', 'to': '2020-01-01'})) == [('file', 2)]
 
 
+def test_added_on_a_day_is_the_searchers_day(library, catalog):
+    """added_at is UTC. Photos a wormhole delivered at 20:45 in Texas on the 2nd
+    are added at 02:45 UTC on the 3rd, and "added on the 2nd" must find them."""
+    conn = _db(catalog)
+    conn.execute("UPDATE file_contents SET added_at = '2026-12-01 23:00:00' WHERE id = 1")
+    conn.execute("UPDATE file_contents SET added_at = '2026-12-03 02:45:41' WHERE id = 2")
+    conn.execute("UPDATE file_contents SET added_at = '2026-12-03 07:00:00' WHERE id = 3")
+    conn.commit()
+    conn.close()
+    day = {'added_from': '2026-12-02', 'added_to': '2026-12-02'}
+    # UTC-6: the 2nd runs from 06:00 on the 2nd to 06:00 on the 3rd, UTC.
+    assert _ids(_search(library, tzo='360', **day)) == [('file', 2)]
+    # No offset: the UTC day, as before.
+    assert _ids(_search(library, **day)) == []
+    assert set(_ids(_search(library, added_from='2026-12-03'))) == {('file', 2), ('file', 3)}
+    r = library.get('/api/catalogs/1/search', query_string={'added_from': 'yesterday'})
+    assert r.status_code == 400
+
+
+def test_with_a_filter_no_word_or_a_short_one_is_enough(library):
+    """A filter on its own lists everything it matches, "*" means the same, and
+    beside a filter a word shorter than the name index's three characters is
+    allowed - matched on the stored name. Without a filter it is still refused."""
+    assert set(_ids(_search(library, type='photo'))) == {('file', 1), ('file', 2)}
+    assert set(_ids(_search(library, type='photo', q='*'))) == {('file', 1), ('file', 2)}
+    assert _ids(_search(library, type='photo', q='IM')) == [('file', 2)]
+    r = library.get('/api/catalogs/1/search', query_string={'q': 'IM'})
+    assert r.status_code == 400 and 'too short' in r.get_json()['error']
+
+
 def test_near_a_point_by_geohash(library):
     assert _ids(_search(library, near='40.713,-74.006', radius='1km')) == [('file', 1)]
     assert _ids(_search(library, q='near:48.85,2.35,5km')) == [('file', 2)]

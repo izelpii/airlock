@@ -1,0 +1,8 @@
+# No deep-learning framework, as in backend-pets: the image model (DINOv2
+# ViT-S/14) is an ONNX file exported once by tools/export_image_model.py and run under onnxruntime.
+flask==3.0.0
+flask-cors==4.0.0
+gunicorn>=21.2.0
+numpy>=1.24.0
+onnxruntime>=1.17.0
+Pillow>=10.0.0

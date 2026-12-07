@@ -525,8 +525,17 @@ def install(app, db, enabled=True):
 # public host - the same kind of decision as a deployment's password
 # (deployment-publish-to-server-spec.md section 8.1). Owner only, reads included:
 # a server's address and its key line are not for every viewer.
+#
+# Catalog transfers and Compare (catalog-transfer-spec.md sections 9 and 12.5):
+# sending an album to another catalog, moving it, reading what was moved, and
+# comparing two catalogs all need OWNER - reads included. The other catalog,
+# named in the body or query, is checked by the route itself.
 _OWNER_RULE_FRAGMENTS = ('/access', '/password', '/removed-files/purge',
-                         '/servers', '/publish-runs')
+                         '/servers', '/publish-runs', '/send-to-catalog',
+                         '/catalog-transfers', '/transfer-targets', '/moved-assets')
+# Rule PREFIXES, where a fragment would also catch an unrelated route:
+# '/compare' alone is in /faces/<id>/compare.
+_OWNER_RULE_PREFIXES = ('/api/catalogs/<int:catalog_id>/compare',)
 
 
 def _minimum_role_for_request():
@@ -543,6 +552,8 @@ def _minimum_role_for_request():
 
     if any(fragment in rule for fragment in _OWNER_RULE_FRAGMENTS):
         return 'owner'
+    if any(rule.startswith(prefix) for prefix in _OWNER_RULE_PREFIXES):
+        return 'owner'
 
     # Backups: anyone with the catalog sees its cards; only an owner creates,
     # changes, runs or restores one (backup-backrest-spec.md section 5.1).
@@ -554,7 +565,18 @@ def _minimum_role_for_request():
             and request.method in ('PUT', 'DELETE'):
         return 'owner'
 
+    # Deleting a catalog's image-search index sits beside the switch on the
+    # catalog form, which only an owner can change.
+    if rule == '/api/catalogs/<int:catalog_id>/similar/index' and request.method == 'DELETE':
+        return 'owner'
+
     if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return 'viewer'
+
+    # Reverse image search by upload is a POST that reads and changes nothing,
+    # and a viewer can already search (reverseImageSearch-spec.md 8.4). The
+    # EXACT rule, so a later /similar/<x> that writes does not inherit it.
+    if rule == '/api/catalogs/<int:catalog_id>/similar' and request.method == 'POST':
         return 'viewer'
     return 'editor'
 

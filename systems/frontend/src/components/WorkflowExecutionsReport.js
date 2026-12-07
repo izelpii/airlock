@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  CContainer,
   CAlert,
   CCard,
   CCardHeader,
@@ -17,12 +16,14 @@ import {
   CPagination,
   CPaginationItem,
 } from '@coreui/react';
-import { useCatalog } from '../context/CatalogContext';
 import { catalogAPI, workflowAPI } from '../services/api';
-import IngestionCards from '../components/IngestionCards';
+import IngestionCards from './IngestionCards';
 
-const WorkflowExecutions = () => {
-  const { activeCatalog } = useCatalog();
+// ─── Executions: the Workflows page's second tab ─────────────────────────────
+// What ran, when, and what it did with each file. It was a report of its own
+// (/workflow-executions, under Reports); it sits beside the pipeline now, since
+// that is where a run is started and watched. The old address redirects here.
+const WorkflowExecutionsReport = ({ catalogId }) => {
   const [catalog, setCatalog] = useState(null);
   const [loading, setLoading] = useState(true);
   const [workflowExecutionsPage, setWorkflowExecutionsPage] = useState(1);
@@ -33,17 +34,18 @@ const WorkflowExecutions = () => {
   const itemsPerPage = 25;
 
   useEffect(() => {
-    if (activeCatalog) {
+    if (catalogId) {
       loadCatalog();
     } else {
       setLoading(false);
     }
-  }, [activeCatalog]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogId]);
 
   const loadCatalog = async () => {
     try {
       setLoading(true);
-      const response = await catalogAPI.getById(activeCatalog.id);
+      const response = await catalogAPI.getById(catalogId);
       setCatalog(response.data);
     } catch (err) {
       console.error('Failed to load catalog:', err);
@@ -68,7 +70,7 @@ const WorkflowExecutions = () => {
       if (!executionFiles[executionId]) {
         setLoadingExecutionFiles(prev => ({ ...prev, [executionId]: true }));
         try {
-          const response = await workflowAPI.getExecutionFiles(activeCatalog.id, executionId);
+          const response = await workflowAPI.getExecutionFiles(catalogId, executionId);
           setExecutionFiles(prev => ({ ...prev, [executionId]: response.data }));
           setExecutionFilesPage(prev => ({ ...prev, [executionId]: 1 }));
         } catch (err) {
@@ -131,35 +133,20 @@ const WorkflowExecutions = () => {
     );
   };
 
-  if (!activeCatalog) {
-    return (
-      <CContainer fluid className="px-4 py-4">
-        <CAlert color="info">
-          No catalog selected. Please open a catalog from the <strong>Catalogs</strong> page first.
-        </CAlert>
-      </CContainer>
-    );
-  }
-
   if (loading) {
     return (
-      <CContainer fluid className="px-4 py-4">
-        <div className="text-center py-5">
-          <CSpinner color="primary" />
-        </div>
-      </CContainer>
+      <div className="text-center py-5">
+        <CSpinner color="primary" />
+      </div>
     );
   }
 
-  if (!catalog) return null;
+  if (!catalog) {
+    return <CAlert color="warning" className="mb-0">Could not load the executions.</CAlert>;
+  }
 
   return (
-    <CContainer fluid className="px-4 py-4">
-      <div className="mt-4">
-        {/* Page title */}
-        <div className="d-flex justify-content-between align-items-center mb-4">
-          <h3>Workflow Executions: {catalog.name}</h3>
-        </div>
+      <div data-testid="executions">
 
         {/* ── Ingestion runs ──────────────────────────────────────────────
             FIRST, because it answers the question the page is usually opened
@@ -171,12 +158,12 @@ const WorkflowExecutions = () => {
             <strong>Ingestion Runs</strong>
           </CCardHeader>
           <CCardBody>
-            <IngestionCards catalogId={activeCatalog?.id} />
+            <IngestionCards catalogId={catalogId} />
           </CCardBody>
         </CCard>
 
         {/* Workflow Executions Card */}
-        <CCard className="mb-4">
+        <CCard className="mb-0">
           <CCardHeader>
             <strong>Workflow Executions</strong>
             <CBadge color="info" className="ms-2">{catalog.workflow_executions?.length || 0}</CBadge>
@@ -316,8 +303,7 @@ const WorkflowExecutions = () => {
           </CCardBody>
         </CCard>
       </div>
-    </CContainer>
   );
 };
 
-export default WorkflowExecutions;
+export default WorkflowExecutionsReport;

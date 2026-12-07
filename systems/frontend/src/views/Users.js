@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  CContainer, CRow, CCol, CCard, CCardBody, CCardHeader, CButton, CForm,
-  CFormInput, CFormLabel, CFormCheck, CFormSwitch, CAlert, CSpinner, CBadge,
+  CContainer, CRow, CCol, CCard, CCardBody, CButton, CForm,
+  CFormInput, CFormLabel, CFormCheck, CFormSwitch, CAlert, CSpinner,
   CModal, CModalHeader, CModalTitle, CModalBody, CModalFooter,
 } from '@coreui/react';
 import CIcon from '@coreui/icons-react';
@@ -10,6 +10,9 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { userAPI } from '../services/api';
 import UserAvatar from '../components/UserAvatar';
+import {
+  CardHead, StatusPill, CARD_KIND_ACCENT, cardChromeStyle, cardLabelStyle,
+} from '../components/CardChrome';
 
 /**
  * Admin > Users — account administration.
@@ -29,7 +32,7 @@ import UserAvatar from '../components/UserAvatar';
 // Narrower and shorter than a catalog card (400x600): a user has an avatar, a
 // name and two switches, not a storage configuration.
 const CARD_W = 320;
-const CARD_H = 360;
+const CARD_H = 380;
 
 const Users = () => {
   const { user: me, isAdmin } = useAuth();
@@ -153,35 +156,46 @@ const Users = () => {
             return (
               <CCol key={u.id} xs="auto">
                 <div style={{ width: CARD_W, height: CARD_H }}>
-                  <CCard className="shadow-sm" style={{
+                  <CCard style={{
                     width: '100%', height: '100%',
-                    display: 'flex', flexDirection: 'column', overflow: 'hidden',
+                    display: 'flex', flexDirection: 'column',
+                    ...cardChromeStyle('user', { muted: !u.is_active }),
                   }}>
-                    <CCardHeader className="d-flex justify-content-between align-items-center py-2">
-                      <div className="me-2 overflow-hidden">
-                        <div className="fw-semibold text-truncate">
-                          {u.display_name}
-                          {isSelf && <CBadge color="info" className="ms-2">you</CBadge>}
-                        </div>
-                        <small className="text-muted d-block text-truncate">{u.username}</small>
-                      </div>
-                      <div className="d-flex flex-shrink-0 gap-1">
-                        {!isSelf && (
-                          <CButton color="danger" variant="ghost" size="sm"
-                                   title="Delete user" onClick={() => remove(u)}>
-                            <CIcon icon={cilTrash} />
+                    <CardHead
+                      kind="user"
+                      muted={!u.is_active}
+                      title={u.display_name}
+                      actions={(
+                        <>
+                          {!isSelf && (
+                            <CButton color="danger" variant="ghost" size="sm" className="me-1"
+                                     title="Delete user" onClick={() => remove(u)}>
+                              <CIcon icon={cilTrash} />
+                            </CButton>
+                          )}
+                          <CButton color="info" variant="ghost" size="sm"
+                                   title="Edit user: profile, linked person, password, devices"
+                                   onClick={() => navigate(`/users/${u.id}`)}>
+                            <CIcon icon={cilPencil} />
                           </CButton>
-                        )}
-                        <CButton color="info" variant="ghost" size="sm"
-                                 title="Edit user: profile, linked person, password, devices"
-                                 onClick={() => navigate(`/users/${u.id}`)}>
-                          <CIcon icon={cilPencil} />
-                        </CButton>
-                      </div>
-                    </CCardHeader>
+                        </>
+                      )}
+                      meta={(
+                        <>
+                          <span className="me-1 text-truncate">{u.username}</span>
+                          {isSelf && (
+                            <StatusPill colour={CARD_KIND_ACCENT.user}>you</StatusPill>
+                          )}
+                          {Boolean(u.is_admin) && <StatusPill>admin</StatusPill>}
+                          {!u.is_active && (
+                            <StatusPill colour="#c62828" border="#f1aeb5">disabled</StatusPill>
+                          )}
+                        </>
+                      )}
+                    />
 
-                    <CCardBody className="d-flex flex-column align-items-center"
-                               style={{ flex: 1, overflow: 'auto' }}>
+                    <CCardBody className="d-flex flex-column align-items-center border-top"
+                               style={{ flex: 1, overflow: 'auto', padding: '12px 12px 8px 16px' }}>
                       <UserAvatar
                         userId={u.id}
                         name={u.display_name}
@@ -189,8 +203,8 @@ const Users = () => {
                         version={u.person_id || 0}
                         style={{ marginTop: 4, marginBottom: 12 }}
                       />
-                      <div className="text-muted text-truncate mb-3"
-                           style={{ fontSize: '0.82rem', maxWidth: '100%' }}
+                      <div className="text-truncate mb-3"
+                           style={{ fontSize: '0.8rem', color: '#6c757d', maxWidth: '100%' }}
                            title={u.email || ''}>
                         {u.email || 'No email'}
                       </div>
@@ -198,7 +212,7 @@ const Users = () => {
                       <div className="w-100 mt-auto">
                         <div className="d-flex align-items-center justify-content-between py-2"
                              style={{ borderTop: '1px solid #f0f0f0' }}>
-                          <span style={{ fontSize: '0.85rem' }}>Administrator</span>
+                          <span style={cardLabelStyle}>Administrator</span>
                           <div className="d-flex align-items-center gap-2">
                             <span className={u.is_admin ? 'text-body' : 'text-muted'}
                                   style={{ fontSize: '0.8rem' }}>
@@ -217,7 +231,7 @@ const Users = () => {
                         </div>
                         <div className="d-flex align-items-center justify-content-between py-2"
                              style={{ borderTop: '1px solid #f0f0f0' }}>
-                          <span style={{ fontSize: '0.85rem' }}>Active</span>
+                          <span style={cardLabelStyle}>Active</span>
                           <div className="d-flex align-items-center gap-2">
                             <span className={u.is_active ? 'text-body' : 'text-danger'}
                                   style={{ fontSize: '0.8rem' }}>

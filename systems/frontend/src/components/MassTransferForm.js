@@ -1,10 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
-  CModal, CModalHeader, CModalTitle, CModalBody, CModalFooter, CButton, CAlert,
-  CSpinner, CFormSelect, CFormInput, CFormLabel, CRow, CCol,
+  CButton, CAlert, CSpinner, CFormSelect, CFormInput, CFormLabel, CRow, CCol,
 } from '@coreui/react';
-import CIcon from '@coreui/icons-react';
-import { cilPeople } from '@coreui/icons';
 import { transferAPI } from '../services/api';
 import { TTL_OPTIONS, DEFAULT_TTL, formatDeadline } from './TransferBatch';
 
@@ -13,26 +10,28 @@ import { TTL_OPTIONS, DEFAULT_TTL, formatDeadline } from './TransferBatch';
 // person gets their own wormhole code - one code reaches one person, once - and
 // all the codes share one deadline of at most three days
 // (documentation/specs/album-mass-transfer-spec.md, section 7.2).
+//
+// The Transfers page's "Sending to multiple" tab, under its album list. It was
+// a dialog opened from the album card's Mass transfer button.
 
 export const MIN_PEOPLE = 2;
 export const MAX_PEOPLE = 20;
 const MAX_LABEL = 40;
 
-const MassTransferModal = ({ visible, album, catalogId, onClose, onCreated }) => {
+const MassTransferForm = ({ album, catalogId, onCreated }) => {
   const [count, setCount] = useState(MIN_PEOPLE);
   const [ttl, setTtl] = useState(DEFAULT_TTL);
   const [labels, setLabels] = useState(Array(MIN_PEOPLE).fill(''));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
-  // A fresh form for each album the dialog is opened for.
+  // A fresh form for each album chosen.
   useEffect(() => {
-    if (!visible) return;
     setCount(MIN_PEOPLE);
     setTtl(DEFAULT_TTL);
     setLabels(Array(MIN_PEOPLE).fill(''));
     setError(null);
-  }, [visible, album?.id]);
+  }, [album?.id]);
 
   // Fields come and go from the END, so what was typed is kept (spec 7.2).
   const changeCount = (n) => {
@@ -82,14 +81,7 @@ const MassTransferModal = ({ visible, album, catalogId, onClose, onCreated }) =>
   );
 
   return (
-    <CModal visible={visible} onClose={onClose} size="lg">
-      <CModalHeader>
-        <CModalTitle>
-          <CIcon icon={cilPeople} className="me-2" />
-          Send &ldquo;{album?.name}&rdquo; to several people
-        </CModalTitle>
-      </CModalHeader>
-      <CModalBody>
+    <div>
         {error && <CAlert color="danger">{error}</CAlert>}
         <CRow className="g-3 mb-3 align-items-center">
           <CCol xs="auto"><CFormLabel htmlFor="mt-count" className="mb-0">How many people?</CFormLabel></CCol>
@@ -135,15 +127,12 @@ const MassTransferModal = ({ visible, album, catalogId, onClose, onCreated }) =>
           working, and you can make new ones. Airlock must stay running until
           everyone has the album - restarting it ends the codes still waiting.
         </div>
-      </CModalBody>
-      <CModalFooter>
-        <CButton color="secondary" variant="ghost" onClick={onClose}>Cancel</CButton>
-        <CButton color="primary" disabled={saving} onClick={create}>
+
+        <CButton color="primary" className="mt-3" disabled={saving || !album} onClick={create}>
           {saving ? <CSpinner size="sm" /> : `Create ${count} codes`}
         </CButton>
-      </CModalFooter>
-    </CModal>
+    </div>
   );
 };
 
-export default MassTransferModal;
+export default MassTransferForm;

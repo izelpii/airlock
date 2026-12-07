@@ -97,6 +97,7 @@ in2/
 
 # Model weights & downloaded artifacts
 systems/backend-deepface/deepface_weights/
+systems/backend-clip/weights/
 *.h5
 *.pb
 *.onnx

@@ -24,6 +24,8 @@ migration.
 import sqlite3
 
 from face_best_match import ensure_best_match_schema
+from face_ai_tags import ensure_ai_tags_schema
+from face_similar_people import ensure_similar_people_schema
 
 # The registry is the source of truth for ids and dimensions; the table below is
 # seeded from it. Imported defensively so that a catalog can still be opened if
@@ -214,26 +216,17 @@ def ensure_face_recognition_schema(db, verbose=False):
     ''')
     cur.execute('CREATE INDEX IF NOT EXISTS idx_fcm_cluster ON face_cluster_members(cluster_id)')
 
-    # ── auto-confirm audit trail ──────────────────────────────────────────
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS auto_tag_audit (
-            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-            execution_id        INTEGER,
-            face_detection_id   INTEGER NOT NULL,
-            person_id           INTEGER NOT NULL,
-            contextual_distance REAL NOT NULL,
-            confidence          REAL NOT NULL,
-            evidence            TEXT NOT NULL,
-            action              TEXT NOT NULL,
-            reverted_at         TIMESTAMP,
-            reverted_by         TEXT,
-            created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (face_detection_id) REFERENCES face_detections (id) ON DELETE CASCADE,
-            FOREIGN KEY (person_id)         REFERENCES people (id)          ON DELETE CASCADE
-        )
-    ''')
-    cur.execute('CREATE INDEX IF NOT EXISTS idx_ata_face ON auto_tag_audit(face_detection_id)')
-    cur.execute('CREATE INDEX IF NOT EXISTS idx_ata_exec ON auto_tag_audit(execution_id)')
+    # ── AI face tags ──────────────────────────────────────────────────────
+    # The model's best guesses, in tables of their own with the triggers that
+    # keep them apart from human tags (ai-face-tags-spec.md). This replaced the
+    # auto-confirm audit trail; ensure_ai_tags_schema drops that table if empty.
+    for msg in ensure_ai_tags_schema(cur):
+        note(msg)
+
+    # ── Similar people ────────────────────────────────────────────────────
+    # The second-look list and people's answers (similar-people-spec.md).
+    for msg in ensure_similar_people_schema(cur):
+        note(msg)
 
     # ── perceptual_hash on file_contents ──────────────────────────────────
     # Guarded: on a brand-new catalog this may run before file_contents exists,

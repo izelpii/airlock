@@ -30,6 +30,9 @@ import {
 import { eventAPI, userSettingsAPI, calendarAPI } from '../services/api';
 import { longDate, neighbours } from '../utils/calendarDays';
 import { galleryThumbUrl, GALLERY_THUMB_SIZE } from '../config';
+import {
+  KindPill, StatusPill, CARD_KIND_ACCENT, cardChromeStyle,
+} from '../components/CardChrome';
 import { useCatalog } from '../context/CatalogContext';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -155,23 +158,22 @@ const AddLocationPanel = ({ catalogId, eventId, eventLat, eventLong, userLat, us
   return (
     <CCard
       style={{
-        border: '1.5px solid #28a745',
-        borderRadius: '0 0 10px 10px',     // square at the top, round at the bottom
-        boxShadow: '0 4px 16px rgba(40,167,69,0.15)',
+        ...cardChromeStyle('event'),
+        boxShadow: '0 2px 10px rgba(0,0,0,0.08)',
         height: '100%',
       }}
     >
       <CCardHeader
         style={{
-          background: 'linear-gradient(135deg, #f0fff4 0%, #e8f5e9 100%)',
-          borderBottom: '1px solid #c3e6cb',
+          background: '#fff',
+          borderBottom: '1px solid #e9ecef',
           borderRadius: 0,
           padding: '0.75rem 1rem',
         }}
       >
         <div className="d-flex justify-content-between align-items-center">
-          <span style={{ fontWeight: 600, fontSize: '0.9rem', color: '#155724' }}>
-            <CIcon icon={cilLocationPin} style={{ width: 14, height: 14, marginRight: 6 }} />
+          <span style={{ fontWeight: 600, fontSize: '0.95rem', color: '#212529' }}>
+            <CIcon icon={cilLocationPin} style={{ width: 14, height: 14, marginRight: 6, color: '#868e96' }} />
             Add Location
           </span>
           <button
@@ -303,8 +305,9 @@ const COVER_SIZE = CARD_WIDTH;
 
 // Header plus the one-line detail strip, at the reduced type sizes below. Used
 // for the card's fixed front height and, on the page, to work out how many rows
-// of cards fit the viewport.
-const CARD_CHROME = 80;
+// of cards fit the viewport. 104 since the shared card look (CardChrome) added
+// the colour strip and the EVENT pill above the name.
+const CARD_CHROME = 104;
 export const CARD_HEIGHT = COVER_SIZE + CARD_CHROME;                // 293
 
 const EventCard = ({
@@ -483,8 +486,11 @@ const EventCard = ({
             right: 0,
             height: isFlipped ? undefined : '100%',
             background: isSelected ? '#e3eaf8' : '#fff',
-            border: isSelected ? '1.5px solid #1a73e8' : '1px solid #e0e0e0',
-            borderRadius: '0 0 10px 10px',     // square at the top, round at the bottom
+            // The shared card look (CardChrome): the event colour along the top
+            // edge; selection still shows as the blue outline and tint.
+            border: isSelected ? '1.5px solid #1a73e8' : '1px solid #e9ecef',
+            borderTop: `4px solid ${CARD_KIND_ACCENT.event}`,
+            borderRadius: 6,
             // No padding here any more: the cover runs edge to edge, so the
             // header and the detail strip carry their own.
             padding: 0,
@@ -500,7 +506,10 @@ const EventCard = ({
             minHeight: isFlipped ? undefined : CARD_HEIGHT,
           }}
         >
-          <div style={{ padding: '0.6rem 0.7rem 0.5rem' }}>
+          <div style={{ padding: '0.5rem 0.7rem 0.5rem' }}>
+          <div className="d-flex justify-content-end mb-1">
+            <KindPill label="event" colour={CARD_KIND_ACCENT.event} />
+          </div>
           {(() => {
             const _d = event.start_time ? new Date(event.start_time) : null;
             const _day = _d && !isNaN(_d.getTime()) ? _d.getDate() : null;
@@ -543,9 +552,9 @@ const EventCard = ({
             <div style={{ flex: 1, minWidth: 0 }}>
               <div
                 style={{
-                  fontWeight: 600,
-                  fontSize: '0.82rem',
-                  color: isSelected ? '#1a73e8' : '#212121',
+                  fontWeight: 500,
+                  fontSize: '0.95rem',
+                  color: isSelected ? '#1a73e8' : '#212529',
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
@@ -554,12 +563,9 @@ const EventCard = ({
                 {event.name}
               </div>
               {event.type === 'Manual' && (
-                <CBadge
-                  color="success"
-                  style={{ fontSize: '0.68rem', marginTop: 4, display: 'inline-block' }}
-                >
-                  ✓ Verified
-                </CBadge>
+                <div style={{ marginTop: 3 }}>
+                  <StatusPill colour="#2e7d32" border="#a5d6a7">✓ Verified</StatusPill>
+                </div>
               )}
               <div style={{ fontSize: '0.72rem', color: '#666', marginTop: 2 }}>
                 <CIcon icon={cilCalendar} style={{ width: 11, height: 11, marginRight: 3 }} />
@@ -567,14 +573,6 @@ const EventCard = ({
               </div>
             </div>
             <div className="d-flex align-items-center gap-1">
-              {event.file_count > 0 && (
-                <CBadge
-                  color={isSelected ? 'primary' : 'secondary'}
-                  style={{ fontSize: '0.72rem', flexShrink: 0 }}
-                >
-                  {event.file_count}
-                </CBadge>
-              )}
               <button
                 onClick={handleFlipClick}
                 title="Edit event"
@@ -589,7 +587,7 @@ const EventCard = ({
                   alignItems: 'center',
                   flexShrink: 0,
                 }}
-                onMouseEnter={(e) => { e.currentTarget.style.color = '#1a73e8'; e.currentTarget.style.background = '#e8f0fe'; }}
+                onMouseEnter={(e) => { e.currentTarget.style.color = '#343a40'; e.currentTarget.style.background = '#f1f3f5'; }}
                 onMouseLeave={(e) => { e.currentTarget.style.color = '#888'; e.currentTarget.style.background = 'none'; }}
               >
                 <CIcon icon={cilPencil} style={{ width: 13, height: 13 }} />
@@ -706,16 +704,17 @@ const EventCard = ({
             left: 0,
             right: 0,
             background: '#fff',
-            border: '1.5px solid #1a73e8',
-            borderRadius: '0 0 10px 10px',     // square at the top, round at the bottom
+            border: '1px solid #e9ecef',
+            borderTop: `4px solid ${CARD_KIND_ACCENT.event}`,
+            borderRadius: 6,
             padding: '0.875rem 1rem',
-            boxShadow: '0 4px 16px rgba(26,115,232,0.15)',
+            boxShadow: '0 2px 10px rgba(0,0,0,0.08)',
           }}
         >
           {/* Back header */}
           <div className="d-flex justify-content-between align-items-center mb-3">
-            <span style={{ fontWeight: 600, fontSize: '0.85rem', color: '#1a73e8' }}>
-              <CIcon icon={cilPencil} style={{ width: 13, height: 13, marginRight: 5 }} />
+            <span style={{ fontWeight: 600, fontSize: '0.95rem', color: '#212529' }}>
+              <CIcon icon={cilPencil} style={{ width: 13, height: 13, marginRight: 5, color: '#868e96' }} />
               Edit Event
             </span>
             <button
@@ -1120,7 +1119,7 @@ const Events = () => {
   // This used to ALSO pin the body to `rows * (CARD_HEIGHT + GAP) - GAP` with
   // overflow:hidden, to leave no dead space under the last row. That is what
   // cut the bottom row off. CARD_HEIGHT is an assumption - COVER_SIZE plus a
-  // CARD_CHROME constant of 80 - and the card only takes it as a minHeight, so
+  // CARD_CHROME constant - and the card only takes it as a minHeight, so
   // any card that grows past it (a title that wraps to two lines, a location
   // line) makes its whole row taller than the pinned container, and the hidden
   // overflow slices it.

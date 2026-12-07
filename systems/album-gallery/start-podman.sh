@@ -59,6 +59,13 @@ ALBUM_SESSION_SECRET="${ALBUM_SESSION_SECRET:-}"
 GALLERY_STATE_DIR="${GALLERY_STATE_DIR:-${DATABASE_HOST_DIR}/album-gallery}"
 mkdir -p "$GALLERY_STATE_DIR"
 
+# The name Airlock TV shows for this server (player-api-spec.md section 17). A
+# container cannot see the machine's name, so it is passed in. Its id is kept in
+# the state folder above.
+if [[ -z "${AIRLOCK_SERVER_NAME:-}" ]]; then
+  AIRLOCK_SERVER_NAME="$( { /usr/sbin/scutil --get ComputerName || hostname -s || hostname; } 2>/dev/null | head -1)"
+fi
+
 if [[ "${1:-}" == "--build" ]] || ! podman image exists album-gallery 2>/dev/null; then
   airlock_prepare_build
   # --ulimit: a build step inherits the shell's soft open-file limit (1024 on
@@ -90,6 +97,7 @@ podman run ${AIRLOCK_DETACH_FLAG} --rm --replace --name album-gallery -p 3001:30
   -e CATALOGS_ROOT=/catalogs \
   -e ALBUM_SESSION_SECRET="${ALBUM_SESSION_SECRET}" \
   -e ALBUM_STATE_DIR=/state \
+  -e AIRLOCK_SERVER_NAME="${AIRLOCK_SERVER_NAME}" \
   -v "${CATALOGS_HOST_DIR}":/catalogs:ro,z \
   -v "${GALLERY_STATE_DIR}":/state:z \
   album-gallery

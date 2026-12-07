@@ -115,6 +115,48 @@ _SCHEMA_ENSURED_LOCK = threading.Lock()
 _WAL_SET = set()
 
 
+# What the Photos calendar depends on, and so what must invalidate its cache
+# (app.get_catalog_photo_calendar): which files exist, whether they are
+# removed, their type, path and date, and which file is each group's primary.
+_CALENDAR_TRIGGERS = (
+    ('trg_cal_fc_ins', 'AFTER INSERT ON file_contents', ''),
+    ('trg_cal_fc_del', 'AFTER DELETE ON file_contents', ''),
+    ('trg_cal_fc_upd',
+     'AFTER UPDATE OF master_datetime, removed_at, file_type, file_path, '
+     'image_group_id ON file_contents',
+     'WHEN OLD.master_datetime IS NOT NEW.master_datetime '
+     'OR OLD.removed_at IS NOT NEW.removed_at '
+     'OR OLD.file_type IS NOT NEW.file_type '
+     'OR OLD.file_path IS NOT NEW.file_path '
+     'OR OLD.image_group_id IS NOT NEW.image_group_id'),
+    ('trg_cal_ig_ins', 'AFTER INSERT ON image_groups', ''),
+    ('trg_cal_ig_del', 'AFTER DELETE ON image_groups', ''),
+    ('trg_cal_ig_upd', 'AFTER UPDATE OF primary_file_id ON image_groups',
+     'WHEN OLD.primary_file_id IS NOT NEW.primary_file_id'),
+)
+
+
+def ensure_photo_calendar_generation(cursor):
+    """
+    A counter that moves whenever the Photos calendar could change.
+
+    The calendar is a full pass over file_contents - 0.65 s on a 383,000-file
+    catalog - and the Photos page asks for it on every visit. Triggers, not
+    calls from the code that writes, because files are added, removed and
+    re-dated by workflows in other processes and by a dozen endpoints; a
+    trigger catches every one of them, including writers not yet written.
+    Reading the counter is a one-row lookup.
+    """
+    cursor.execute('CREATE TABLE IF NOT EXISTS photo_calendar_generation ('
+                   'id INTEGER PRIMARY KEY CHECK (id = 1), '
+                   'n INTEGER NOT NULL)')
+    cursor.execute('INSERT OR IGNORE INTO photo_calendar_generation (id, n) '
+                   'VALUES (1, 0)')
+    for name, event, when in _CALENDAR_TRIGGERS:
+        cursor.execute(
+            f'CREATE TRIGGER IF NOT EXISTS {name} {event} {when} BEGIN '
+            'UPDATE photo_calendar_generation SET n = n + 1 WHERE id = 1; END')
+
 
 class CatalogDatabase:
     """Catalog-specific database for execution results and file tracking"""
@@ -944,6 +986,9 @@ class CatalogDatabase:
             conn.commit()
         except Exception:
             pass  # Column already exists
+        # "This date is wrong" (date_flags.py): its column and partial index.
+        import date_flags
+        date_flags.ensure_schema(conn)
         cursor.execute('''
             CREATE INDEX IF NOT EXISTS idx_file_contents_image_group
             ON file_contents (image_group_id)
@@ -1089,6 +1134,13 @@ class CatalogDatabase:
                        'ON file_operations (operation_type, status)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_fc_sha_removed '
                        'ON file_contents (sha256_hash, removed_at)')
+        # "Is this path an original?" - asked before deleting every derivative
+        # when photos are moved or purged (catalog_transfer_runner, catalog_cleanup
+        # keep=). Without it each answer was a scan of file_contents: 22% of a
+        # move's cleaning time. One pass over file_contents to build.
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_fc_file_path '
+                       'ON file_contents (file_path)')
+        ensure_photo_calendar_generation(cursor)
         conn.commit()
 
         # The import's duplicate check is `WHERE sha256_hash = ?`, once per
@@ -1385,6 +1437,10 @@ class CatalogDatabase:
         import wormhole_transfer
         wormhole_transfer.ensure_schema(cursor)
 
+        # Uploads from the browser (documentation/specs/upload-spec.md section 5).
+        import upload_batches
+        upload_batches.ensure_schema(cursor)
+
         # The phased picture import's work items and per-phase progress
         # (documentation/features/parallelism.md section 4).
         from workflows.lib.import_schema import ensure_import_schema
@@ -1399,6 +1455,11 @@ class CatalogDatabase:
         # (documentation/specs/deployment-publish-to-server-spec.md section 5).
         import publish
         publish.ensure_schema(conn)
+
+        # What a catalog transfer moved out of this catalog, and the re-import
+        # block that reads it (documentation/specs/catalog-transfer-spec.md 5.3).
+        import moved_assets
+        moved_assets.ensure_schema(conn)
 
         conn.commit()
         conn.close()
@@ -2016,7 +2077,16 @@ class PeopleModel:
         # candidate_person_id as an audit trail and declares no foreign key.
         # An audit entry describing a decision should outlive its subject.
         ('tag_person', 'person_id'),
-        ('auto_tag_audit', 'person_id'),
+        # AI tags (ai-face-tags-spec.md): the people trigger removes these too.
+        ('face_ai_tags', 'person_id'),
+        ('face_ai_rejections', 'person_id'),
+        ('face_ai_reviews', 'person_id'),
+        # Similar people (similar-people-spec.md): its people trigger does the same.
+        ('similar_people_items', 'person_a'),
+        ('similar_people_items', 'person_b'),
+        ('face_identity_checks', 'pair_lo'),
+        ('face_identity_checks', 'pair_hi'),
+        ('face_identity_checks', 'chosen_person_id'),
     )
 
     def delete_person(self, person_id: int) -> Dict[str, int]:
@@ -2317,6 +2387,7 @@ class FaceDetectionModel:
             SELECT fd.*, p.name as person_name
             FROM face_detections fd
             LEFT JOIN people p ON fd.person_id = p.id
+            -- 'Auto-Confirmed' is no longer written (ai-face-tags-spec.md 10)
             WHERE fd.file_id = ? AND fd.source IN ('Manual', 'Auto-Confirmed')
             ORDER BY fd.created_at
         """, (file_id,))

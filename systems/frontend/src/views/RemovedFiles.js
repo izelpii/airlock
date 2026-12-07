@@ -7,6 +7,7 @@ import CIcon from '@coreui/icons-react';
 import { cilActionUndo, cilTrash, cilReload } from '@coreui/icons';
 import { removedFilesAPI } from '../services/api';
 import { useCatalog } from '../context/CatalogContext';
+import MovedAssets from '../components/MovedAssets';
 
 // ─── Removed files ────────────────────────────────────────────────────────────
 // Photos and videos removed from the catalog (the File card on Photos and
@@ -200,6 +201,9 @@ const RemovedFiles = () => {
           )}
         </CCardBody>
       </CCard>
+
+      {/* Owner-only on the server, like purge: what a move took away. */}
+      {isOwner && <MovedAssets catalogId={catalogId} />}
     </CContainer>
   );
 };

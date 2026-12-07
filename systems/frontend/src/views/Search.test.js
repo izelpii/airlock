@@ -10,12 +10,13 @@ const mockResults = [1, 2, 3, 4, 5].map((id) => ({
   kind: 'file', file_id: id, name: `p${id}.jpg`, thumbnail_url: `/t/${id}`, people: [], pets: [],
 }));
 const mockAdds = [];
+const mockSearches = [];
 
 jest.mock('../services/api', () => {
   const ok = (data) => () => Promise.resolve({ data });
   return {
     __esModule: true,
-    searchAPI: { search: () => Promise.resolve({ data: { results: mockResults, total: 40, total_capped: false, next_cursor: null } }) },
+    searchAPI: { search: (catalogId, p) => { mockSearches.push(new URLSearchParams(p).toString()); return Promise.resolve({ data: { results: mockResults, total: 40, total_capped: false, next_cursor: null } }); } },
     savedSearchAPI: {
       list: ok({ saved_searches: [{ id: 9, name: 'Trip', file_count: 0 }] }),
       addFiles: (catalogId, sid, body) => {
@@ -52,7 +53,7 @@ async function mount(path = '/search?q=beach') {
   return { container, root, button, boxes, click };
 }
 
-beforeEach(() => { mockAdds.length = 0; });
+beforeEach(() => { mockAdds.length = 0; mockSearches.length = 0; });
 
 test('select all, then untick one: the rest stay selected and the search is sent less it', async () => {
   const { container, root, button, boxes, click } = await mount();
@@ -104,5 +105,24 @@ test('after Run again, the selection goes into that saved search - no name asked
   expect(mockAdds).toEqual([{ file_ids: [1, 3], added_from: 'q=beach' }]);
   expect(document.body.textContent).not.toContain("Keeps this search's query");
   expect(container.textContent).toContain('Trip: added 1');
+  act(() => root.unmount());
+});
+
+test('added on a day: one date, sent with the time zone, shown as one chip', async () => {
+  const { container, root, button, click } = await mount();
+  await click(button('Filters'));
+  const from = container.querySelector('[data-testid="filter-added-from"]');
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  await act(async () => {
+    setValue.call(from, '2026-12-02');
+    from.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  const last = new URLSearchParams(mockSearches[mockSearches.length - 1]);
+  expect(last.get('added_from')).toBe('2026-12-02');
+  expect(last.get('added_to')).toBe('2026-12-02');
+  expect(last.get('tzo')).toBe(String(new Date().getTimezoneOffset()));
+  expect(container.textContent).toContain('Added on: 2026-12-02');
+  expect(container.textContent).not.toContain('Added to:');
   act(() => root.unmount());
 });

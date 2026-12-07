@@ -40,11 +40,10 @@ _LIBRAW_FLIP = {3: Image.Transpose.ROTATE_180, 5: Image.Transpose.ROTATE_90,
 
 
 def _is_raw(path):
-    try:
-        import media_types
-        return media_types.is_raw_original(path)
-    except ImportError:            # pragma: no cover
-        return os.path.splitext(path)[1].lower() in {'.cr2', '.cr3', '.nef', '.arw', '.dng'}
+    # No fallback list: a narrower private copy here is how this test drifted
+    # (fix-raw-import-spec.md section 7.2). media_types imports everywhere.
+    import media_types
+    return media_types.is_raw_original(path)
 
 
 def _widest(rungs):
@@ -53,11 +52,79 @@ def _widest(rungs):
     return None if any(w is None for w in widths) else max(widths)
 
 
+class RawNotRenderable(Exception):
+    """
+    Neither LibRaw nor the file's own embedded preview gives a picture. The file
+    is still a photograph - filed, dated and listed, with no preview - never a
+    failure that sends it to Others (fix-raw-import-spec.md section 7.3).
+    """
+
+
+# EXIF Orientation -> the PIL transpose that undoes it.
+_EXIF_ORIENT = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
+                4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+                6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+                8: Image.Transpose.ROTATE_90}
+
+PREVIEW_TAGS = ('JpgFromRaw', 'PreviewImage', 'ThumbnailImage')
+
+
+def _exiftool(args, timeout=60):
+    import subprocess
+    return subprocess.run(['exiftool', *args], capture_output=True, timeout=timeout).stdout
+
+
+def _exiftool_preview(path, log):
+    """
+    The largest embedded preview ExifTool can pull out of `path`, oriented by
+    the RAW's own Orientation tag, or None. For the formats LibRaw cannot
+    develop (Sigma's Foveon .x3f since LibRaw 0.21) and files it refuses.
+    """
+    best = None
+    for tag in PREVIEW_TAGS:
+        try:
+            data = _exiftool(['-b', f'-{tag}', path])
+        except Exception as exc:             # no exiftool, or it hung
+            log.append(f'  exiftool -{tag} failed: {exc}')
+            continue
+        if not data:
+            continue
+        try:
+            img = Image.open(io.BytesIO(data))
+            img.load()
+        except Exception:
+            continue
+        if best is None or img.width * img.height > best.width * best.height:
+            best = img
+    if best is None:
+        return None
+    try:
+        orientation = int((_exiftool(['-n', '-s3', '-Orientation', path]) or b'1').strip() or 1)
+    except (ValueError, Exception):
+        orientation = 1
+    if orientation in _EXIF_ORIENT:
+        best = best.transpose(_EXIF_ORIENT[orientation])
+    return best
+
+
 def _load_raw(path, need_width, log):
     """
     (image, (true_w, true_h)) for a RAW file, oriented, using the cheapest source
-    that still covers `need_width` (None = the full size is wanted).
+    that still covers `need_width` (None = the full size is wanted). When LibRaw
+    cannot open or develop it, the embedded preview through ExifTool; when there
+    is none either, RawNotRenderable.
     """
+    try:
+        return _load_raw_libraw(path, need_width, log)
+    except Exception as exc:
+        log.append(f'  LibRaw could not render it ({exc}); trying the embedded preview')
+        img = _exiftool_preview(path, log)
+        if img is None:
+            raise RawNotRenderable(f'this RAW format cannot be previewed ({exc})') from exc
+        return img, img.size, 'embedded preview (exiftool)'
+
+
+def _load_raw_libraw(path, need_width, log):
     import rawpy
     with rawpy.imread(path) as raw:
         sizes = raw.sizes
@@ -217,6 +284,10 @@ def render_image_once(task, creation_from_ts):
         ok = base is not None
         return {'id': task['id'], 'ok': ok, 'rows': rows, 'logs': logs, 'duration': None,
                 'error': None if ok else 'no 1200px rendering could be made'}
+    except RawNotRenderable as exc:
+        # Not a failure of the file: it is a photo with no preview.
+        return {'id': task['id'], 'ok': False, 'not_renderable': True, 'rows': rows,
+                'logs': logs, 'duration': None, 'error': str(exc)}
     except Exception as exc:
         return {'id': task['id'], 'ok': False, 'rows': rows, 'logs': logs,
                 'duration': None, 'error': str(exc)}

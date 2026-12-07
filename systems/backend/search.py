@@ -26,7 +26,7 @@ import math
 import re
 import shlex
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import search_index
 from media_types import RAW_EXTENSIONS, VIDEO_EXTENSIONS
@@ -42,7 +42,7 @@ SORTS = {'date': "COALESCE(fc.master_datetime, '')", 'name': 'LOWER(fc.file_name
          'size': 'COALESCE(fc.file_size, 0)'}
 
 KEYWORDS = {'person', 'pet', 'date', 'from', 'to', 'on', 'place', 'near', 'event', 'album',
-            'sha', 'type', 'camera', 'is', 'has', 'name', 'description'}
+            'sha', 'type', 'camera', 'is', 'has', 'name', 'description', 'tags'}
 
 
 class SearchError(ValueError):
@@ -68,6 +68,10 @@ def parse(args, photo_types):
     c = {
         'words': [], 'names': [], 'people': _ids(a.get('person')), 'people_names': [],
         'people_mode': 'any' if a.get('person_mode') == 'any' else 'all',
+        # Which tags find a person: 'all' (human and AI, the default) or
+        # 'human'. AI tags count only while the catalog shows them - see
+        # _ai_on (ai-face-tags-spec.md 7).
+        'tags': 'human' if a.get('tags') == 'human' else 'all',
         'pets': _ids(a.get('pet')), 'pet_names': [],
         'unnamed_faces': a.get('unnamed_faces') == '1', 'faces': a.get('faces') or None,
         'date': a.get('date') or None, 'from': a.get('from') or None, 'to': a.get('to') or None,
@@ -82,7 +86,12 @@ def parse(args, photo_types):
         'min_size': a.get('min_size') or None, 'max_size': a.get('max_size') or None,
         'duration_min': a.get('duration_min') or None, 'orientation': a.get('orientation') or None,
         'description': a.get('description') or None, 'date_source': a.get('date_source') or None,
+        # '1': only files whose date a person marked wrong; '0': only the rest.
+        'date_invalid': a.get('date_invalid') if a.get('date_invalid') in ('0', '1') else None,
         'added_from': a.get('added_from') or None, 'added_to': a.get('added_to') or None,
+        # The searcher's UTC offset in minutes, as JavaScript's getTimezoneOffset
+        # gives it (UTC minus local): added_at is UTC, a day added is theirs.
+        'tzo': a.get('tzo') or None,
         'duplicates': a.get('duplicates') != '0', 'only_duplicates': False,
         'removed': a.get('removed') == '1',
         'sort': a.get('sort') if a.get('sort') in SORTS else 'date',
@@ -103,6 +112,8 @@ def _parse_box(q, c):
     except ValueError:                          # an unbalanced quote: take it literally
         tokens = q.split()
     for tok in tokens:
+        if not tok.strip('*%?'):
+            continue                            # "*": everything - the filters decide
         key, sep, value = tok.partition(':')
         key = key.lower()
         if not sep or key not in KEYWORDS or not value:
@@ -112,6 +123,8 @@ def _parse_box(q, c):
             c['people_names'].append(value)
         elif key == 'pet':
             c['pet_names'].append(value)
+        elif key == 'tags':
+            c['tags'] = 'human' if value.lower() == 'human' else 'all'
         elif key in ('date', 'from', 'to', 'on', 'camera', 'type', 'description'):
             c[key] = value
         elif key == 'place':
@@ -134,6 +147,8 @@ def _parse_box(q, c):
                 c['only_duplicates'] = True
             elif value == 'removed':
                 c['removed'] = True
+            elif value in ('date-wrong', 'date-invalid', 'wrong-date'):
+                c['date_invalid'] = '1'
         elif key == 'has':
             if value == 'gps':
                 c['has_gps'] = '1'
@@ -143,9 +158,24 @@ def _parse_box(q, c):
                 c['unnamed_faces'] = True
 
 
+# Criteria that narrow a search on their own. With any of them, a word may be
+# shorter than the name index's MIN_CHARS: the filter keeps the set small, and
+# a short word is matched by LIKE on file names instead (_words).
+_FILTERS = ('people', 'people_names', 'pets', 'pet_names', 'unnamed_faces', 'faces', 'date',
+            'from', 'to', 'on', 'undated', 'locations', 'place_names', 'near', 'has_gps',
+            'events', 'event_names', 'albums', 'album_names', 'sha', 'similar_to', 'type',
+            'camera', 'min_size', 'max_size', 'duration_min', 'orientation', 'description',
+            'date_source', 'date_invalid', 'added_from', 'added_to', 'only_duplicates')
+
+
+def has_filter(c):
+    return any(c.get(k) not in (None, False, '', []) for k in _FILTERS)
+
+
 def _validate(c):
+    filtered = has_filter(c)
     for w in c['words'] + c['names']:
-        if len(w) < search_index.MIN_CHARS and not w.isdigit():
+        if len(w) < search_index.MIN_CHARS and not w.isdigit() and not filtered:
             raise SearchError(f'"{w}" is too short: search for at least '
                               f'{search_index.MIN_CHARS} characters')
     if c['sha'] and (len(c['sha']) < 8 or not re.fullmatch(r'[0-9a-f]+', c['sha'])):
@@ -155,6 +185,16 @@ def _validate(c):
     for k in ('from', 'to'):
         if c[k] and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', c[k]):
             raise SearchError(f'{k} is a day: 2019-07-04')
+    for k in ('added_from', 'added_to'):
+        if c[k] and not re.fullmatch(r'\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?', c[k]):
+            raise SearchError(f'{k} is a day: 2026-12-02')
+    if c['tzo'] is not None:
+        try:
+            c['tzo'] = int(c['tzo'])
+        except ValueError:
+            raise SearchError('tzo is minutes from UTC')
+        if abs(c['tzo']) > 16 * 60:
+            raise SearchError('tzo is minutes from UTC')
     if c['on'] and not re.fullmatch(r'\d{2}-\d{2}', c['on']):
         raise SearchError('on is a month and day: 07-04')
     if c['near']:
@@ -290,6 +330,19 @@ def _base(c, q):
         q.add('fc.removed_at IS NULL')
 
 
+def _added_bound(value, tzo, end):
+    """
+    The added_at (UTC, 'YYYY-MM-DD HH:MM:SS') that starts the day `value`, or -
+    with `end` - the day after it, in the searcher's time zone. Photos received
+    on an evening in Texas are added the next day in UTC; "added on the 2nd"
+    must still find them. A value with a time is taken as it is.
+    """
+    if len(value) > 10:
+        return value + ('~' if end else '')
+    day = datetime.strptime(value, '%Y-%m-%d') + timedelta(days=1 if end else 0)
+    return (day + timedelta(minutes=tzo or 0)).strftime('%Y-%m-%d %H:%M:%S')
+
+
 def _date_range(value):
     lo = value
     return lo, lo + '~'
@@ -315,7 +368,14 @@ def _criteria(conn, c, q, matched):
         groups = ([sorted({i for g in person_groups for i in g})] if c['people_mode'] == 'any'
                   else person_groups)
         for g in groups:
-            q.only(f'SELECT DISTINCT file_id FROM face_detections WHERE person_id IN ({_in(g)})', *g)
+            if c.get('ai'):
+                # A human tag OR an AI tag finds the person; both are index
+                # lookups (idx_fat_person_file on the AI side).
+                q.only(f'SELECT file_id FROM face_detections WHERE person_id IN ({_in(g)}) '
+                       f'UNION SELECT file_id FROM face_ai_tags WHERE person_id IN ({_in(g)})',
+                       *g, *g)
+            else:
+                q.only(f'SELECT DISTINCT file_id FROM face_detections WHERE person_id IN ({_in(g)})', *g)
     for g in [[p] for p in c['pets']] + _people_ids(conn, c['pet_names'], 'pet'):
         q.only(f'SELECT DISTINCT file_id FROM pet_detections WHERE person_id IN ({_in(g)})', *g)
     if c['unnamed_faces']:
@@ -417,10 +477,12 @@ def _criteria(conn, c, q, matched):
         q.add('fc.description LIKE ?', '%' + c['description'] + '%')
     if c['date_source']:
         q.add('fc.master_datetime_source = ?', c['date_source'])
+    if c['date_invalid'] is not None:
+        q.add('fc.date_invalid = ?', int(c['date_invalid']))
     if c['added_from']:
-        q.add('fc.added_at >= ?', c['added_from'])
+        q.add('fc.added_at >= ?', _added_bound(c['added_from'], c['tzo'], end=False))
     if c['added_to']:
-        q.add('fc.added_at < ?', c['added_to'] + '~')
+        q.add('fc.added_at < ?', _added_bound(c['added_to'], c['tzo'], end=True))
 
 
 def _words(conn, c, q, matched, dup_ops):
@@ -446,7 +508,10 @@ def _words(conn, c, q, matched, dup_ops):
             # Everything else a word can be, each through an index - never a
             # subquery tested against every file in the catalog.
             like = '%' + w + '%'
-            for sql in (
+            ai_names = (('SELECT DISTINCT t.file_id FROM face_ai_tags t WHERE t.person_id IN '
+                         '(SELECT id FROM people WHERE name LIKE ? AND COALESCE(kind, \'person\') = \'person\')',)
+                        if c.get('ai') else ())
+            for sql in ai_names + (
                     'SELECT DISTINCT fd.file_id FROM face_detections fd WHERE fd.person_id IN '
                     '(SELECT id FROM people WHERE name LIKE ? AND COALESCE(kind, \'person\') = \'person\')',
                     'SELECT DISTINCT pd.file_id FROM pet_detections pd WHERE pd.person_id IN '
@@ -457,6 +522,11 @@ def _words(conn, c, q, matched, dup_ops):
                     '(SELECT id FROM events WHERE name LIKE ?)',
                     'SELECT id FROM file_contents WHERE description LIKE ?'):
                 files.update(r[0] for r in conn.execute(sql, (like,)))
+        if len(w) < search_index.MIN_CHARS:
+            # Too short for the trigram index (allowed only beside a filter):
+            # the stored name, by LIKE.
+            files.update(r[0] for r in conn.execute(
+                'SELECT id FROM file_contents WHERE file_name LIKE ?', ('%' + w + '%',)))
         q.selective = True
         q.add(f'fc.id IN (SELECT id FROM {q.temp(files)})')
     return bool(c['words'] or c['names'])
@@ -464,6 +534,7 @@ def _words(conn, c, q, matched, dup_ops):
 
 def _union(conn, c, matched):
     """(sql, params) of every result row: (sk, rank, file_id, op_id, kind)."""
+    c['ai'] = _ai_on(conn, c)
     files_q = _Q(conn)
     _base(c, files_q)
     _criteria(conn, c, files_q, matched)
@@ -501,6 +572,21 @@ def _union(conn, c, matched):
     return ' UNION ALL '.join(parts), params, single
 
 
+def _ai_on(conn, c):
+    """
+    Whether AI tags find people in this search: asked for (tags = all, the
+    default) AND the catalog shows them. In shadow mode AI tags are being
+    checked, not used, so a search is human-only whatever it asks for.
+    """
+    if c.get('tags') == 'human':
+        return False
+    try:
+        import face_ai_tags
+        return face_ai_tags.mode_of(conn) == 'on'
+    except Exception:
+        return False
+
+
 def _cursor_encode(row):
     return base64.urlsafe_b64encode(json.dumps(list(row)).encode()).decode().rstrip('=')
 
@@ -520,7 +606,8 @@ def run(conn, c, after=None, limit=PAGE):
     matched = {}
     union, params, single = _union(conn, c, matched)
     if union is None:
-        return {'results': [], 'total': 0, 'total_capped': False, 'next_cursor': None}
+        return {'results': [], 'total': 0, 'total_capped': False, 'next_cursor': None,
+                'ai_tags': c.get('ai', False)}
     order = 'DESC' if c['dir'] == 'desc' else 'ASC'
     cmp = '<' if c['dir'] == 'desc' else '>'
     page_params = list(params)
@@ -546,7 +633,8 @@ def run(conn, c, after=None, limit=PAGE):
     total = conn.execute(f'SELECT COUNT(*) FROM (SELECT 1 FROM ({union}) LIMIT {COUNT_CAP + 1})',
                          params).fetchone()[0]
     return {
-        'results': describe(conn, rows, matched),
+        'results': describe(conn, rows, matched, ai=c['ai']),
+        'ai_tags': c['ai'],
         'total': min(total, COUNT_CAP),
         'total_capped': total > COUNT_CAP,
         'next_cursor': _cursor_encode(rows[-1]) if more and rows else None,
@@ -571,7 +659,7 @@ def _in(ids):
     return ','.join('?' * len(ids))
 
 
-def describe(conn, rows, matched=None):
+def describe(conn, rows, matched=None, ai=False):
     """The page's rows, with what the list shows - a handful of indexed lookups
     for the page's files, never for the whole result."""
     matched = matched or {}
@@ -581,7 +669,7 @@ def describe(conn, rows, matched=None):
     files = {r[0]: r for r in conn.execute(
         f'SELECT fc.id, fc.file_name, fc.file_type, fc.file_size, fc.master_datetime, '
         f'fc.master_datetime_source, fc.sha256_hash, fc.removed_at, fc.duration_seconds, '
-        f'fc.description, g.kind FROM file_contents fc '
+        f'fc.description, g.kind, fc.date_invalid FROM file_contents fc '
         f'LEFT JOIN image_groups g ON g.id = fc.image_group_id WHERE fc.id IN ({_in(fids)})', fids)}
     exif = {r[0]: r for r in conn.execute(
         f'SELECT file_id, camera_make, camera_model, width, height, latitude, longitude '
@@ -594,6 +682,16 @@ def describe(conn, rows, matched=None):
             unnamed[fid] = unnamed.get(fid, 0) + 1
         elif name and name not in people.setdefault(fid, []):
             people[fid].append(name)
+    # AI names, apart from human ones; a person a human tagged in the photo
+    # is listed only once, as human (ai-face-tags-spec.md 7.2).
+    ai_people = {}
+    if ai:
+        for fid, name in conn.execute(
+                f'SELECT t.file_id, p.name FROM face_ai_tags t JOIN people p ON p.id = t.person_id '
+                f'WHERE t.file_id IN ({_in(fids)})', fids):
+            if name and name not in people.get(fid, []) \
+                    and name not in ai_people.setdefault(fid, []):
+                ai_people[fid].append(name)
     for fid, name in conn.execute(
             f'SELECT pd.file_id, p.name FROM pet_detections pd JOIN people p ON p.id = pd.person_id '
             f'WHERE pd.file_id IN ({_in(fids)})', fids):
@@ -631,11 +729,13 @@ def describe(conn, rows, matched=None):
             'taken': f[4], 'taken_source': f[5], 'type': kind, 'size': f[3],
             'width': e[3] if e else None, 'height': e[4] if e else None,
             'camera': ' '.join(x for x in (e[1], e[2]) if x) if e else None,
-            'people': people.get(fid, []), 'pets': pets.get(fid, []),
+            'people': people.get(fid, []), 'ai_people': ai_people.get(fid, []),
+            'pets': pets.get(fid, []),
             'unnamed_faces': unnamed.get(fid, 0),
             'place': places.get(fid) or (f'{e[5]:.4f}, {e[6]:.4f}' if e and e[5] is not None else None),
             'event': events.get(fid), 'original': originals.get(fid),
             'sha256': f[6], 'removed_at': f[7], 'duration': f[8], 'description': f[9],
+            'date_invalid': bool(f[11]),
             'matched': None, 'duplicate': None,
         }
         hit = matched.get(('d', op)) if op else matched.get(('f', fid))

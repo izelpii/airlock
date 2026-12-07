@@ -16,6 +16,11 @@ The ladder (video-page-spec.md section 4):
     remux         right codecs, wrong layout: copy the streams, move the index
     transcode     anything else: scale the long edge to max_edge, H.264 8-bit
 
+HDR (iPhone video is HLG, often Dolby Vision 8.4 on top) is always
+transcoded, and converted to SDR BT.709 on the way (sdr_filter). An 8-bit
+proxy that kept the source's BT.2020/HLG labels looked right in a browser,
+which ignores them, and blown out on Apple TV, which obeys them (2026-11-12).
+
 Encoders, tried in the order given; the software one is always last:
     h264_videotoolbox   Apple (macOS, native only)
     h264_nvenc          NVIDIA, proprietary driver (native, or a container with
@@ -57,6 +62,14 @@ SOFTWARE = 'libx264'
 HARDWARE = ('h264_videotoolbox', 'h264_nvenc', 'h264_qsv', 'h264_vaapi',
             'h264_v4l2m2m')
 
+# The transfer curves that make a video HDR: HLG (iPhone, Dolby Vision 8.4's
+# base layer) and PQ (HDR10, Dolby Vision 8.1).
+HDR_TRANSFERS = ('arib-std-b67', 'smpte2084')
+
+# What every proxy made from HDR is labelled: plain SDR. Without these the
+# encoder copies the source's BT.2020/HLG labels onto 8-bit SDR pixels.
+SDR_TAGS = ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709']
+
 # VA-API needs a DRM render node by path. Discovered rather than assumed: a
 # machine can have several (two GPUs, or an iGPU beside a card), and on a
 # hybrid-graphics laptop the first one is often the one that cannot encode.
@@ -85,11 +98,16 @@ def available():
 
 
 def probe(path):
-    """{width, height, duration, vcodec, acodec}, or None when ffprobe cannot read it."""
+    """
+    {width, height, duration, vcodec, acodec, transfer, primaries, hdr}, or None
+    when ffprobe cannot read it. `transfer` and `primaries` are ffprobe's names
+    ('arib-std-b67', 'bt2020') or None; `hdr` is True for an HLG or PQ video.
+    """
     try:
         result = subprocess.run(
             ['ffprobe', '-v', 'error',
-             '-show_entries', 'stream=width,height,codec_name,codec_type',
+             '-show_entries',
+             'stream=width,height,codec_name,codec_type,color_transfer,color_primaries',
              '-show_entries', 'format=duration',
              '-of', 'json', path],
             capture_output=True, text=True, timeout=60)
@@ -99,12 +117,17 @@ def probe(path):
     except Exception as exc:
         print(f'[video] ffprobe failed for {os.path.basename(path)}: {exc}')
         return None
-    info = {'width': 0, 'height': 0, 'duration': 0.0, 'vcodec': None, 'acodec': None}
+    info = {'width': 0, 'height': 0, 'duration': 0.0, 'vcodec': None, 'acodec': None,
+            'transfer': None, 'primaries': None, 'hdr': False}
     for stream in data.get('streams', []):
         if stream.get('codec_type') == 'video' and not info['vcodec']:
             info['vcodec'] = stream.get('codec_name')
             info['width'] = int(stream.get('width') or 0)
             info['height'] = int(stream.get('height') or 0)
+            known = lambda v: v if v and v not in ('unknown', 'unspecified') else None  # noqa: E731
+            info['transfer'] = known(stream.get('color_transfer'))
+            info['primaries'] = known(stream.get('color_primaries'))
+            info['hdr'] = info['transfer'] in HDR_TRANSFERS
         elif stream.get('codec_type') == 'audio' and not info['acodec']:
             info['acodec'] = stream.get('codec_name')
     try:
@@ -141,15 +164,28 @@ def is_faststart(path):
     return False
 
 
+# The containers a passthrough original may already be in. The caller links the
+# original in as <stem>_proxy.mp4 (lib.utilities.create_video_proxy), so it must
+# BE an MP4: a QuickTime .mov with the same H.264/AAC inside is remuxed instead -
+# lossless, seconds - rather than served as video/mp4 under a name it is not.
+PASSTHROUGH_EXTENSIONS = ('.mp4', '.m4v')
+
+
 def plan(info, path, max_edge=PROXY_MAX_EDGE):
     """'passthrough', 'remux' or 'transcode' for a probed video."""
     long_edge = max(info['width'], info['height'])
+    # HDR is never passed through or remuxed, even as H.264: it has to become
+    # SDR to look right on every player (sdr_filter).
     browser_codecs = (info['vcodec'] in ('h264', 'avc1')
-                      and info['acodec'] in ('aac', None))
+                      and info['acodec'] in ('aac', None)
+                      and not info.get('hdr'))
     # The original is used as-is only when it is no bigger than the copy would be.
     small_enough = bool(long_edge) and long_edge <= max_edge
     if browser_codecs and small_enough:
-        return 'passthrough' if is_faststart(path) else 'remux'
+        if (os.path.splitext(path)[1].lower() in PASSTHROUGH_EXTENSIONS
+                and is_faststart(path)):
+            return 'passthrough'
+        return 'remux'
     return 'transcode'
 
 
@@ -244,10 +280,66 @@ def filter_args(encoder, info, max_edge=PROXY_MAX_EDGE):
     QSV and V4L2 both accept system-memory frames and upload internally, so
     they need no special chain.
     """
+    sdr = sdr_filter(info)
     if encoder == 'h264_vaapi':
+        if sdr:
+            # The SDR conversion runs on the CPU, so scale there first (it is
+            # cheaper on fewer pixels) and only upload the finished frames.
+            return f'{scale_filter(info, max_edge)},{sdr},format=nv12,hwupload'
         width, height = target_size(info, max_edge)
         return f'format=nv12,hwupload,scale_vaapi={width}:{height}'
+    if sdr:
+        return f'{scale_filter(info, max_edge)},{sdr}'
     return scale_filter(info, max_edge)
+
+
+_zscale_cache = []       # [] not yet looked, [True|False] the answer
+
+
+def has_zscale():
+    """
+    True when this ffmpeg has the zscale filter (libzimg), which real tone
+    mapping needs. Debian and Ubuntu builds have it; Homebrew's does not.
+    Looked for once per process, lazily, like vaapi_device.
+    """
+    if not _zscale_cache:
+        try:
+            out = subprocess.run(['ffmpeg', '-hide_banner', '-filters'],
+                                 capture_output=True, text=True, timeout=30).stdout
+            _zscale_cache.append(any(line.split()[1:2] == ['zscale']
+                                     for line in out.splitlines()))
+        except Exception:
+            _zscale_cache.append(False)
+    return _zscale_cache[0]
+
+
+def sdr_filter(info):
+    """
+    The filters that turn an HDR source into SDR BT.709, or '' for SDR.
+
+    With zscale: linearise, convert BT.2020 to BT.709, tone map with Hable
+    (highlights roll off rather than clip), then encode to the BT.709 curve.
+    npl=100 puts HLG's reference white where an SDR display has its own.
+
+    Without zscale: the stock colorspace filter cannot read HLG or PQ, but it
+    can still convert the BT.2020 gamut and matrix to BT.709, treating the
+    curve as BT.2020's. That is the look a browser has always shown for these
+    proxies - flatter than a real tone map, never blown out - and the labels
+    come out SDR either way (SDR_TAGS).
+    """
+    if not info.get('hdr'):
+        return ''
+    primaries = info.get('primaries') or 'bt2020'
+    # The frames say BT.709 themselves: newer ffmpeg (9) labels the stream from
+    # the frames and lets them override -color_* output options (SDR_TAGS).
+    label = ',setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709'
+    if has_zscale():
+        return (f"zscale=tin={info['transfer']}:pin={primaries}:min=bt2020nc"
+                ':t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
+                'tonemap=tonemap=hable:desat=0,'
+                'zscale=t=bt709:m=bt709:r=tv,format=yuv420p' + label)
+    return (f'colorspace=all=bt709:iall={primaries}:itrc=bt2020-10'
+            ':format=yuv420p' + label)
 
 
 def encoder_args(encoder, crf=PROXY_CRF, preset='veryfast'):
@@ -255,8 +347,9 @@ def encoder_args(encoder, crf=PROXY_CRF, preset='veryfast'):
 
     -pix_fmt yuv420p matters: iPhone HDR is 10-bit HEVC, and without it libx264
     keeps 10 bits and writes H.264 "High 10" - which Firefox and Chrome cannot
-    play (found on oldserver, 2026-10-02). HLG, the iPhone's HDR curve, is made to
-    look right on a standard display, so 8 bits are enough for a preview.
+    play (found on oldserver, 2026-10-02). 8 bits are enough for a preview once an
+    HDR source has been converted to SDR (sdr_filter) and labelled so
+    (SDR_TAGS): the pixels alone are not the whole of it.
     """
     if encoder == 'h264_videotoolbox':
         return ['-c:v', 'h264_videotoolbox', '-q:v', str(VT_QUALITY),
@@ -307,6 +400,7 @@ def proxy_command(src, dst, info, action, encoder=SOFTWARE, crf=PROXY_CRF,
     return (['ffmpeg', '-y'] + init_args(encoder) + decoder_args(encoder)
             + ['-i', src, '-vf', filter_args(encoder, info, max_edge)]
             + encoder_args(encoder, crf, preset)
+            + (SDR_TAGS if info.get('hdr') else [])
             + ['-movflags', '+faststart',
                '-c:a', 'aac', '-b:a', '128k', '-ac', '2', dst])
 
@@ -344,7 +438,7 @@ def make_proxy(src, proxy_path, temp_path, encoders=(SOFTWARE,), crf=PROXY_CRF,
     killed ffmpeg must not leave a file that looks finished).
 
     Returns
-        {'action': 'passthrough', 'duration': ...}
+        {'action': 'passthrough', 'duration': ..., 'width': ..., 'height': ...}
         {'action': 'remux'|'transcode', 'encoder': ..., 'seconds': ..., 'size': ...,
          'width': ..., 'height': ..., 'duration': ..., 'tried': [...]}
         {'action': None, 'error': ..., 'tried': [...]}     every encoder failed
@@ -359,7 +453,10 @@ def make_proxy(src, proxy_path, temp_path, encoders=(SOFTWARE,), crf=PROXY_CRF,
         return None
     action = plan(info, src, max_edge)
     if action == 'passthrough':
-        return {'action': 'passthrough', 'duration': info.get('duration') or None}
+        # The shape too, so the caller can record the original it links in as
+        # the proxy without probing it a second time.
+        return {'action': 'passthrough', 'duration': info.get('duration') or None,
+                'width': info.get('width') or None, 'height': info.get('height') or None}
 
     # Only encoders this module knows how to drive; anything else would quietly
     # run as libx264 under another name.
@@ -405,9 +502,11 @@ def make_poster(src, poster_path, temp_path, size=POSTER_SIZE, nice=0, info=None
     info = info or probe(src) or {}
     duration = info.get('duration') or 0.0
     seek = POSTER_SEEK_SECONDS if duration > POSTER_SEEK_SECONDS * 2 else 0.0
+    # The same SDR conversion as the proxy, so the still matches the video.
+    sdr = sdr_filter(info)
     cmd = ['ffmpeg', '-y', '-ss', str(seek), '-i', src, '-frames:v', '1',
            '-vf', (f'scale={size}:{size}:force_original_aspect_ratio=increase,'
-                   f'crop={size}:{size}'),
+                   f'crop={size}:{size}' + (f',{sdr}' if sdr else '')),
            '-q:v', '3', temp_path]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=120,

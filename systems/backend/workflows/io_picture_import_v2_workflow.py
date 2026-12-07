@@ -59,10 +59,12 @@ from io_picture_import_workflow import (                      # noqa: E402
     is_raw_file, find_groups, record_stopped, stop_message,
 )
 from catalog import Catalog                                   # noqa: E402
+import moved_assets                                           # noqa: E402
 from lib.import_pipeline import Progress, now_iso             # noqa: E402
 from media_types import sniff                                 # noqa: E402
 from lib import storage_profile as sp                         # noqa: E402
-from lib.ingest_io import hash_file, hash_and_copy            # noqa: E402
+from lib.ingest_io import (hash_file, hash_and_copy, link_staged,  # noqa: E402
+                           link_from_catalog_transfer)
 from lib.render_once import render_image_once                 # noqa: E402
 from lib.utilities import _cache_dir_for                      # noqa: E402
 import json                                                   # noqa: E402
@@ -400,6 +402,25 @@ class _StreamRun(_ImportRun):
                 # An earlier path has this content and will be placed first:
                 # this one is a duplicate within the run. Nothing to copy.
                 return sha, None, size or 0, None
+        if link_from_catalog_transfer(self.source_dir, path):
+            # A catalog transfer's file: hash, then a hard link instead of a
+            # copy (catalog-transfer-spec.md section 6.4.1). The duplicate check
+            # comes first, as above, so a duplicate is never linked either.
+            try:
+                sha = _timed(hash_file, path, self.chunk)
+                dup = self._catalog_row(sha)
+                if dup:
+                    return sha, None, size or 0, dup
+                if self._claim(sha, path):
+                    return sha, None, size or 0, None
+                link_staged(path, staged_abs)
+                with self._lock:
+                    self.linked_files = getattr(self, 'linked_files', 0) + 1
+                return sha, os.path.relpath(staged_abs, self.target_dir), size or 0, None
+            except OSError as exc:
+                if not os.path.exists(path):
+                    raise
+                print(f'Could not link {os.path.basename(path)} ({exc}); copying it instead')
         try:
             sha = _timed(hash_and_copy, path, staged_abs, self.chunk, self.burst)
         except OSError as exc:
@@ -424,13 +445,26 @@ class _StreamRun(_ImportRun):
             return first < path
 
     def _catalog_row(self, sha):
+        """
+        The catalog's row with this content, removed rows included. Failing
+        that, a file a catalog transfer MOVED out of this catalog counts as a
+        duplicate too, with no row: the re-import block of
+        catalog-transfer-spec.md section 8.5.
+        """
         if not sha:
             return None
-        row = _thread_reader(self.db_path).execute(
+        reader = _thread_reader(self.db_path)
+        row = reader.execute(
             'SELECT id, file_name, removed_at FROM file_contents WHERE sha256_hash=? '
             'ORDER BY id LIMIT 1',
             (sha,)).fetchone()
-        return dict(row) if row else None
+        if row:
+            return dict(row)
+        moved = moved_assets.lookup(reader, sha)
+        if moved:
+            return {'id': None, 'file_name': moved_assets.skip_reason(moved),
+                    'removed_at': None, 'moved': moved}
+        return None
 
     def _describe(self, item):
         """
@@ -519,9 +553,11 @@ class _StreamRun(_ImportRun):
             # repeated within this run waits for the end of the run
             # (_write_duplicate_ops), in case the copy it repeats fails to place
             # and it has to be imported instead.
+            moved_away = dup.get('moved') if dup and not winner else None
             moved_op = (self._duplicate_moved_op(
                 dup['id'], item['source_path'], sha, dup['file_name'], dup.get('removed_at'),
-                item['size']) if self.move_mode and dup and not winner else None)
+                item['size'], reason=dup['file_name'] if moved_away else None)
+                if self.move_mode and dup and not winner else None)
 
             def _duplicate(conn, winner=winner, dup=dup, row=row, moved_op=moved_op):
                 if winner:
@@ -540,16 +576,21 @@ class _StreamRun(_ImportRun):
                             'details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', moved_op)
                         self.progress.bump('resolve', skipped=1, catalogue_duplicates=1)
                         return
+                    if dup.get('moved'):
+                        details = f"{dup['file_name']}; SHA256: {sha}"
+                    else:
+                        details = f'Duplicate hash: {sha}' + (
+                            f"; already indexed as file_contents id {dup['id']}"
+                            if self.reference_mode else '')
                     self._file_op(conn, dup['id'], 'index' if self.reference_mode else 'skip',
                                   item['source_path'], self._would_be_target(row), 'skipped',
-                                  f'Duplicate hash: {sha}' + (
-                                      f"; already indexed as file_contents id {dup['id']}"
-                                      if self.reference_mode else ''))
+                                  details)
                     self.progress.bump('resolve', skipped=1, catalogue_duplicates=1)
             self.writer.submit(_duplicate)
             if not moved_op:
                 print(f"Skipping duplicate file: {os.path.basename(item['source_path'])}"
-                      + (f" (same as {dup['file_name']})" if dup else ''))
+                      + ((f" ({dup['file_name']})" if dup.get('moved')
+                          else f" (same as {dup['file_name']})") if dup else ''))
             return
 
         if sha:

@@ -43,6 +43,7 @@ spec:
         - "ollama.airlock.lan"
         - "transcode.airlock.lan"
         - "pets.airlock.lan"
+        - "clip.airlock.lan"
 
   containers:
     - name: workflow-backend

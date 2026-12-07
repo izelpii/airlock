@@ -176,6 +176,23 @@
       ],
       "default": false,
       "order": 90
+    },
+    {
+      "script": "ai_index_images.py",
+      "name": "Index Photos for Image Search",
+      "description": "Measure what each photo looks like, so Reverse image search can find photos like an image you give it.",
+      "type": "AI / ML",
+      "ingestion": false,
+      "_default_comment": [
+        "Not seeded: created when Reverse image search is switched on for the",
+        "catalog (app.apply_image_search_enabled through",
+        "workflow_defaults.create_image_search_workflows), the pets pattern.",
+        "Writes only <catalog>/embeddings.db.",
+        "",
+        "See documentation/specs/reverseImageSearch-spec.md section 6."
+      ],
+      "default": false,
+      "order": 95
     }
   ]
 }

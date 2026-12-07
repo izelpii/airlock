@@ -24,6 +24,8 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from catalog import Catalog
 import embedding_models
+import face_ai_tags
+import face_similar_people
 from media_types import RAW_EXTENSIONS, VIDEO_EXTENSIONS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib.stopping import stop_requested, record_stopped  # noqa: E402
@@ -150,10 +152,8 @@ CLUSTER_MAX_REFINE_DEPTH = 4
 # Per-photo assignment (Phase 2, constraint C3)
 ASSIGNMENT_MIN_P = 0.50       # below this a face is left unassigned
 
-# Auto-confirm (Phase 4) — disabled until the evaluation harness clears it
-AUTO_CONFIRM_ENABLED    = False
-AUTO_CONFIRM_MIN_P      = 0.995
-AUTO_CONFIRM_MIN_MARGIN = 0.15
+# Phase 4 (auto-confirm) was superseded by AI face tags: a separate layer in
+# face_ai_tags.py that never writes face_detections (ai-face-tags-spec.md).
 
 _SCRIPT_BASENAME = os.path.basename(os.path.abspath(__file__))
 
@@ -395,28 +395,6 @@ def ensure_schema(catalog_db_path: str) -> None:
                 'ALTER TABLE face_similarity_scores ADD COLUMN contextual_assigned INTEGER DEFAULT 0')
         except Exception:
             pass
-
-    # Auto-confirm audit trail (Phase 4). Every automatic assignment lands here
-    # with the evidence that justified it, so a run can be reviewed and reverted.
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS auto_tag_audit (
-            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-            execution_id        INTEGER,
-            face_detection_id   INTEGER NOT NULL,
-            person_id           INTEGER NOT NULL,
-            contextual_distance REAL NOT NULL,
-            confidence          REAL NOT NULL,
-            evidence            TEXT NOT NULL,
-            action              TEXT NOT NULL,
-            reverted_at         TIMESTAMP,
-            reverted_by         TEXT,
-            created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (face_detection_id) REFERENCES face_detections (id) ON DELETE CASCADE,
-            FOREIGN KEY (person_id) REFERENCES people (id) ON DELETE CASCADE
-        )
-    ''')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_ata_face ON auto_tag_audit(face_detection_id)')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_ata_exec ON auto_tag_audit(execution_id)')
 
     # The audit table is created by ai_ml_faces_recognition_workflow.py; create it
     # here too so constraint eliminations can always be recorded.
@@ -1559,28 +1537,34 @@ def resolve_per_photo_assignment(catalog_db_path: str) -> int:
     """
     conn = sqlite3.connect(catalog_db_path, timeout=30)
     conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
 
     # Reads only: Python's sqlite3 opens no transaction for a SELECT, so no
     # lock is held while these run, however long they take.
-    cursor.execute(
+    #
+    # Only rows that could win are read. A row below ASSIGNMENT_MIN_P is never
+    # assigned and takes neither its face nor its person from anyone, so it
+    # changes nothing - and it is nearly all of them: this read every scored
+    # row (28 M on `family`), loaded them all into memory (8 GB) and took the
+    # better part of an hour. The SQL bound has a hair of slack so float
+    # rounding never drops a row exactly at the threshold; the exact test is
+    # still made below. Rows arrive sorted by photo and are resolved a photo at
+    # a time as they stream in.
+    cursor = conn.execute(
         'SELECT fss.id, fss.query_face_detection_id AS face_id, fss.person_id, '
         '       fss.contextual_distance, fd.file_id '
         'FROM face_similarity_scores fss '
         'INNER JOIN face_detections fd ON fd.id = fss.query_face_detection_id '
         'WHERE fss.contextual_distance IS NOT NULL '
+        '  AND fss.contextual_distance <= ? '
         '  AND fd.person_id IS NULL '
-        'ORDER BY fd.file_id, fss.contextual_distance ASC'
-    )
-
-    by_file: Dict[int, List[sqlite3.Row]] = defaultdict(list)
-    for row in cursor.fetchall():
-        by_file[row['file_id']].append(row)
+        'ORDER BY fd.file_id, fss.contextual_distance ASC',
+        (1.0 - ASSIGNMENT_MIN_P + 1e-9,))
 
     assigned_ids = []
-    for _file_id, rows in by_file.items():
+
+    def resolve(rows):
         taken_faces, taken_people = set(), set()
-        for row in sorted(rows, key=lambda r: r['contextual_distance']):
+        for row in rows:                   # sorted by contextual_distance
             p = 1.0 - row['contextual_distance']
             if p < ASSIGNMENT_MIN_P:
                 break                      # rows are sorted; nothing better follows
@@ -1589,6 +1573,14 @@ def resolve_per_photo_assignment(catalog_db_path: str) -> int:
             taken_faces.add(row['face_id'])
             taken_people.add(row['person_id'])
             assigned_ids.append(row['id'])
+
+    photo, rows = None, []
+    for row in cursor:
+        if row['file_id'] != photo:
+            resolve(rows)
+            photo, rows = row['file_id'], []
+        rows.append(row)
+    resolve(rows)
 
     marked = {r[0] for r in conn.execute(
         'SELECT id FROM face_similarity_scores WHERE contextual_assigned = 1')}
@@ -1607,166 +1599,6 @@ def resolve_per_photo_assignment(catalog_db_path: str) -> int:
                 [(i,) for i in to_mark])
     conn.close()
     return len(assigned_ids)
-
-
-# ─── Auto-confirm (Phase 4) ───────────────────────────────────────────────────
-
-def auto_confirm(catalog_db_path: str, execution_id: Optional[int]) -> Dict:
-    """
-    Assign identities without human review, but only where the evidence is
-    overwhelming and unambiguous.
-
-    Every one of these must hold before a face is tagged:
-      1. p >= AUTO_CONFIRM_MIN_P                 - the model is near-certain
-      2. p(best) - p(second) >= MIN_MARGIN       - and not torn between two people
-      3. at least one contextual signal fired    - never on appearance alone
-      4. the row survived constraints C1/C2      - guaranteed by contextual_distance
-      5. it won the per-photo assignment (C3)    - one person per photo
-      6. AUTO_CONFIRM_ENABLED is True            - a deliberate operator decision
-
-    Faces are marked source='Auto-Confirmed', NOT 'Manual'. That single choice is
-    what breaks the error-amplification loop: reference extraction selects
-    source='Manual', so an auto-tag can never become a reference for future
-    auto-tagging. Only a human confirming it promotes it to 'Manual', and only then
-    does it start teaching the model.
-
-    Every assignment is recorded in auto_tag_audit with its full evidence, so any
-    run can be reviewed and reverted wholesale.
-    """
-    if not AUTO_CONFIRM_ENABLED:
-        return {'auto_confirmed': 0, 'enabled': False}
-
-    conn = sqlite3.connect(catalog_db_path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-
-    # Candidates: assignment winners on faces that are still unidentified
-    cursor.execute(
-        "SELECT fss.id, fss.query_face_detection_id AS face_id, fss.person_id, "
-        "       fss.contextual_distance, fss.contextual_evidence "
-        "FROM face_similarity_scores fss "
-        "INNER JOIN face_detections fd ON fd.id = fss.query_face_detection_id "
-        "WHERE fss.contextual_assigned = 1 "
-        "  AND fss.contextual_distance IS NOT NULL "
-        "  AND fd.person_id IS NULL "
-        "  AND fd.source = 'Automatic'"
-    )
-    winners = cursor.fetchall()
-
-    confirmed = 0
-    now_iso = datetime.now().isoformat()
-
-    for row in winners:
-        p = 1.0 - row['contextual_distance']
-        if p < AUTO_CONFIRM_MIN_P:
-            continue
-
-        try:
-            evidence = json.loads(row['contextual_evidence'] or '{}')
-        except (TypeError, ValueError):
-            continue
-
-        # Gate 3 - context must have contributed something
-        if not evidence.get('terms'):
-            continue
-
-        # Gate 2 - clear daylight to the runner-up for this face
-        cursor.execute(
-            'SELECT MIN(contextual_distance) FROM face_similarity_scores '
-            'WHERE query_face_detection_id = ? AND person_id != ? '
-            '  AND contextual_distance IS NOT NULL',
-            (row['face_id'], row['person_id'])
-        )
-        runner_up = cursor.fetchone()[0]
-        if runner_up is not None:
-            if p - (1.0 - runner_up) < AUTO_CONFIRM_MIN_MARGIN:
-                continue
-
-        cursor.execute(
-            "UPDATE face_detections SET person_id = ?, source = 'Auto-Confirmed' "
-            "WHERE id = ? AND person_id IS NULL",
-            (row['person_id'], row['face_id'])
-        )
-        if cursor.rowcount == 0:
-            continue
-
-        cursor.execute(
-            'INSERT INTO auto_tag_audit '
-            '(execution_id, face_detection_id, person_id, contextual_distance, '
-            ' confidence, evidence, action, created_at) '
-            "VALUES (?, ?, ?, ?, ?, ?, 'auto_confirmed', ?)",
-            (execution_id, row['face_id'], row['person_id'],
-             row['contextual_distance'], p, row['contextual_evidence'], now_iso)
-        )
-        confirmed += 1
-
-    conn.commit()
-    conn.close()
-    return {'auto_confirmed': confirmed, 'enabled': True}
-
-
-def revert_auto_tags(catalog_db_path: str, execution_id: Optional[int] = None,
-                     face_detection_id: Optional[int] = None,
-                     reverted_by: str = 'user') -> int:
-    """
-    Undo auto-confirmations, restoring each face to person_id = NULL and
-    source = 'Automatic'.
-
-    Scope by execution_id (undo a whole run) or face_detection_id (undo one).
-    Only rows still marked 'Auto-Confirmed' are touched, so a face a human has
-    since confirmed is never silently un-confirmed.
-
-    Returns the number of faces reverted.
-    """
-    conn = sqlite3.connect(catalog_db_path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-
-    where, params = [], []
-    if execution_id is not None:
-        where.append('ata.execution_id = ?')
-        params.append(execution_id)
-    if face_detection_id is not None:
-        where.append('ata.face_detection_id = ?')
-        params.append(face_detection_id)
-    if not where:
-        conn.close()
-        raise ValueError('revert_auto_tags requires execution_id or face_detection_id')
-
-    cursor.execute(
-        'SELECT ata.id, ata.face_detection_id, ata.person_id '
-        'FROM auto_tag_audit ata '
-        'INNER JOIN face_detections fd ON fd.id = ata.face_detection_id '
-        "WHERE ata.action = 'auto_confirmed' AND ata.reverted_at IS NULL "
-        "  AND fd.source = 'Auto-Confirmed' AND " + ' AND '.join(where),
-        params
-    )
-    rows = cursor.fetchall()
-
-    now_iso = datetime.now().isoformat()
-    for row in rows:
-        cursor.execute(
-            "UPDATE face_detections SET person_id = NULL, source = 'Automatic' "
-            "WHERE id = ? AND source = 'Auto-Confirmed'",
-            (row['face_detection_id'],)
-        )
-        cursor.execute(
-            'UPDATE auto_tag_audit SET reverted_at = ?, reverted_by = ? WHERE id = ?',
-            (now_iso, reverted_by, row['id'])
-        )
-        cursor.execute(
-            'INSERT INTO auto_tag_audit '
-            '(execution_id, face_detection_id, person_id, contextual_distance, '
-            ' confidence, evidence, action, created_at) '
-            "SELECT execution_id, face_detection_id, person_id, contextual_distance, "
-            "       confidence, evidence, 'reverted', ? "
-            'FROM auto_tag_audit WHERE id = ?',
-            (now_iso, row['id'])
-        )
-
-    conn.commit()
-    conn.close()
-    return len(rows)
 
 
 # ─── Main execute ─────────────────────────────────────────────────────────────
@@ -1849,7 +1681,7 @@ def _execute(catalog, catalog_db_path, target_dir, progress_callback, execution_
         return {
             'faces_scored': 0, 'scores_updated': 0, 'candidates_eliminated': 0,
             'cooccurrence_edges': 0, 'perceptual_hashes_added': 0,
-            'near_duplicate_pairs': 0, 'assignments': 0, 'auto_confirmed': 0,
+            'near_duplicate_pairs': 0, 'assignments': 0, 'ai_tagged': 0,
             'clusters_formed': cluster_stats['clusters'],
             'clustered_faces': cluster_stats['clustered_faces'],
             'faces_skipped': 0, 'faces_failed': 0,
@@ -2032,12 +1864,24 @@ def _execute(catalog, catalog_db_path, target_dir, progress_callback, execution_
     print('Clustering unidentified faces...')
     cluster_stats = build_face_clusters(catalog_db_path, progress_callback)
 
-    # ── Phase 4, step 9: auto-confirm (off unless explicitly enabled) ────────
-    auto_stats = auto_confirm(catalog_db_path, execution_id)
-    if auto_stats['enabled']:
-        print(f'Auto-confirm: {auto_stats["auto_confirmed"]} face(s) tagged')
-    else:
-        print('Auto-confirm: disabled (AUTO_CONFIRM_ENABLED = False)')
+    # ── Phase 4: AI tags (ai-face-tags-spec.md) ──────────────────────────────
+    # A separate layer: build_ai_tags writes face_ai_tags only - never
+    # face_detections - and raises no trigger. Off unless the catalog's
+    # ai_tags_mode is shadow or on.
+    _check_stop('clustering faces')
+    print('Building AI tags...')
+    ai_stats = face_ai_tags.build_ai_tags(catalog_db_path, execution_id,
+                                          should_stop=_stop_check)
+    if not ai_stats['enabled']:
+        print('  AI tags: off for this catalog')
+
+    # ── Phase 5: Similar people (similar-people-spec.md) ─────────────────────
+    # Derived list only: writes similar_people_items, never face_detections.
+    # Built whatever ai_tags_mode is - it covers what the AI refuses to choose.
+    _check_stop('building AI tags')
+    print('Finding faces that could be either of two people...')
+    sp_stats = face_similar_people.build_items(catalog_db_path, execution_id,
+                                               should_stop=_stop_check)
 
     print(f'\n{"=" * 60}')
     print('Contextual recognition complete!')
@@ -2061,7 +1905,9 @@ def _execute(catalog, catalog_db_path, target_dir, progress_callback, execution_
         'perceptual_hashes_added': hash_stats['hashed'],
         'near_duplicate_pairs': sum(len(v) for v in near_dup.values()) // 2,
         'assignments': assignments,
-        'auto_confirmed': auto_stats['auto_confirmed'],
+        'ai_tagged': ai_stats.get('tagged', 0),
+        'similar_people': {k: sp_stats.get(k, 0)
+                           for k in ('pairs', 'tagged', 'unnamed', 'added', 'removed')},
         'clusters_formed': cluster_stats['clusters'],
         'clustered_faces': cluster_stats['clustered_faces'],
         'faces_skipped': 0,

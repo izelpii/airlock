@@ -23,6 +23,7 @@ const VIDEOS = [
 jest.mock('../services/api', () => ({
   videoAPI: { getAll: () => Promise.resolve({ data: VIDEOS }) },
   photoAPI: { getById: () => Promise.resolve({ data: null }) },
+  albumAPI: { getAll: () => Promise.resolve({ data: [{ id: 3, name: 'Trips', mode: 'tools' }] }) },
 }));
 jest.mock('../context/CatalogContext', () => ({
   useCatalog: () => ({ activeCatalog: { id: 7, name: 'Test' } }),
@@ -66,4 +67,10 @@ test('a deep link opens the linked video, not the oldest one', async () => {
 test('with no video in the link, the newest video opens', async () => {
   await open('/videos');
   expect(location.pathname).toBe('/videos/7/17537');
+});
+
+test('the open video can be added to an album, as a photo can', async () => {
+  const text = await open('/videos/7/17270');
+  expect(text).toContain('Add to album');
+  expect(text).toContain('Trips');
 });

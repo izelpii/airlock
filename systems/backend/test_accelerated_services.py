@@ -28,23 +28,36 @@ needs_ffmpeg = pytest.mark.skipif(not vp.available(), reason='ffmpeg/ffprobe not
 
 
 def _clip(path, codec='libx264', size='640x360', pix_fmt='yuv420p', faststart=True,
-          seconds=2, audio=True):
+          seconds=2, audio=True, extra=()):
     """A short synthetic video with the properties a test needs."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
            f'testsrc=size={size}:rate=25:duration={seconds}']
     if audio:
         cmd += ['-f', 'lavfi', '-i', f'sine=duration={seconds}', '-c:a', 'aac']
-    cmd += ['-c:v', codec, '-pix_fmt', pix_fmt]
+    cmd += ['-c:v', codec, '-pix_fmt', pix_fmt] + list(extra)
     if faststart:
         cmd += ['-movflags', '+faststart']
     subprocess.run(cmd + [path], check=True)
     return path
 
 
+# The labels an iPhone HDR video carries (and old proxies kept by mistake).
+# On the frames (setparams), not as -color_* output options, which ffmpeg 9
+# lets the frames' own "unknown" override.
+HLG = ('-vf', 'setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc')
+
+
+def _hlg_clip(path, pix_fmt='yuv420p10le', size='640x360'):
+    """An HLG video, as small as a test can make it. H.264 rather than HEVC
+    so it needs no libx265; the labels are what make it HDR."""
+    return _clip(path, size=size, pix_fmt=pix_fmt, extra=HLG)
+
+
 def _stream(path):
     out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                          'stream=codec_name,profile,pix_fmt,width,height', '-of', 'json', path],
+                          'stream=codec_name,profile,pix_fmt,width,height,'
+                          'color_primaries,color_transfer,color_space', '-of', 'json', path],
                          capture_output=True, text=True, check=True).stdout
     return json.loads(out)['streams'][0]
 
@@ -71,6 +84,71 @@ def test_a_10_bit_source_becomes_an_8_bit_preview(tmp_path):
     assert r['action'] == 'transcode' and r['encoder'] == 'libx264'
     s = _stream(out)
     assert (s['pix_fmt'], s['profile'], s['width'], s['height']) == ('yuv420p', 'High', 1280, 720)
+
+
+# ─── HDR becomes SDR ─────────────────────────────────────────────────────────
+# An 8-bit proxy that kept an iPhone video's BT.2020/HLG labels looked right in
+# a browser, which ignores them, and blown out on Apple TV, which obeys them.
+
+def _zscale(monkeypatch, available):
+    if available and not vp.has_zscale():
+        pytest.skip("this ffmpeg has no zscale (Homebrew's does not)")
+    monkeypatch.setattr(vp, '_zscale_cache', [available])
+
+
+@needs_ffmpeg
+def test_hdr_is_recognised_and_always_transcoded(tmp_path):
+    # Small, H.264, AAC, faststart: everything passthrough asks for, but HLG.
+    src = _hlg_clip(str(tmp_path / 'hdr.mp4'))
+    info = vp.probe(src)
+    assert (info['hdr'], info['transfer'], info['primaries']) == (True, 'arib-std-b67', 'bt2020')
+    assert vp.plan(info, src) == 'transcode'
+    sdr = vp.probe(_clip(str(tmp_path / 'sdr.mp4')))
+    assert sdr['hdr'] is False and vp.sdr_filter(sdr) == ''
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize('zscale', [True, False], ids=['tone-mapped', 'colorspace-fallback'])
+def test_an_hdr_source_makes_an_sdr_proxy_labelled_sdr(tmp_path, monkeypatch, zscale):
+    _zscale(monkeypatch, zscale)
+    src = _hlg_clip(str(tmp_path / 'hdr.mp4'), size='1920x1080')
+    out = str(tmp_path / 'proxy.mp4')
+    r = vp.make_proxy(src, out, str(tmp_path / 'proxy.partial.mp4'))
+    assert r['action'] == 'transcode'
+    s = _stream(out)
+    assert (s['pix_fmt'], s['width'], s['height']) == ('yuv420p', 1280, 720)
+    assert (s['color_primaries'], s['color_transfer'], s['color_space']) == \
+        ('bt709', 'bt709', 'bt709')
+    assert vp.probe(out)['hdr'] is False
+
+
+@needs_ffmpeg
+def test_an_hdr_poster_is_made_too(tmp_path, monkeypatch):
+    _zscale(monkeypatch, vp.has_zscale())
+    src = _hlg_clip(str(tmp_path / 'hdr.mp4'))
+    poster = str(tmp_path / 'poster.jpg')
+    assert vp.make_poster(src, poster, str(tmp_path / 'poster.partial.jpg'))
+    assert os.path.getsize(poster) > 0
+
+
+def test_every_encoder_converts_hdr_and_labels_it(monkeypatch):
+    monkeypatch.setattr(vp, '_zscale_cache', [True])
+    monkeypatch.setattr(vp, '_vaapi_cache', ['/dev/dri/renderD128'])
+    hdr = {'width': 3840, 'height': 2160, 'duration': 3.0, 'hdr': True,
+           'transfer': 'arib-std-b67', 'primaries': 'bt2020'}
+    sdr = dict(hdr, hdr=False, transfer='bt709', primaries='bt709')
+    for encoder in vp.HARDWARE + (vp.SOFTWARE,):
+        cmd = vp.proxy_command('in.mov', 'out.mp4', hdr, 'transcode', encoder)
+        vf = cmd[cmd.index('-vf') + 1]
+        assert 'tonemap=tonemap=hable' in vf and 'tin=arib-std-b67' in vf, encoder
+        assert vf.startswith('scale='), encoder           # scale first: fewer pixels to convert
+        assert ' '.join(vp.SDR_TAGS) in ' '.join(cmd), encoder
+        plain = vp.proxy_command('in.mov', 'out.mp4', sdr, 'transcode', encoder)
+        assert 'tonemap' not in ' '.join(plain) and '-color_trc' not in plain, encoder
+    vaapi = vp.filter_args('h264_vaapi', hdr)
+    assert vaapi.endswith('format=nv12,hwupload') and 'scale_vaapi' not in vaapi
+    monkeypatch.setattr(vp, '_zscale_cache', [False])
+    assert vp.sdr_filter(hdr).startswith('colorspace=all=bt709:iall=bt2020')
 
 
 @needs_ffmpeg
@@ -182,6 +260,97 @@ def test_the_import_uses_the_service_and_falls_back_without_it(catalogs, monkeyp
     assert r2['action'] == 'transcode' and r2['encoder'] == 'libx264'
     assert os.path.exists(r2['path'])
     assert service._stats['transcodes'] == 1                # not by the service
+
+
+# ─── Passthrough: the original becomes the proxy (player-api-spec.md 9, P1) ─────
+#
+# A passthrough video used to get no file and no row, so a published album -
+# which serves only cache/ - had nothing to play.
+
+def _local(monkeypatch):
+    """create_video_proxy with no transcode service: everything happens here."""
+    from lib import utilities as u
+    monkeypatch.setenv('TRANSCODE_URL', 'http://127.0.0.1:9')
+    monkeypatch.setattr(u, '_CATALOGS_MOUNT', '/no/such/mount')
+    return u
+
+
+def _format(path):
+    out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=format_name',
+                          '-of', 'json', path], capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)['format']['format_name']
+
+
+@needs_ffmpeg
+def test_a_mov_with_browser_codecs_is_remuxed_not_passed_through(tmp_path):
+    mov = _clip(str(tmp_path / 'phone.mov'))
+    assert vp.plan(vp.probe(mov), mov) == 'remux'
+    m4v = _clip(str(tmp_path / 'clip.m4v'))
+    assert vp.plan(vp.probe(m4v), m4v) == 'passthrough'
+
+
+@needs_ffmpeg
+def test_a_passthrough_video_is_hard_linked_in_as_its_proxy(tmp_path, monkeypatch):
+    from datetime import datetime
+    u = _local(monkeypatch)
+    src = _clip(str(tmp_path / 'cat' / 'Videos' / 'p.mp4'))
+    r = u.create_video_proxy(src, str(tmp_path / 'cat'), creation_date=datetime(2025, 1, 2),
+                             name_stem='p')
+    assert r['action'] == 'passthrough'
+    assert r['path'] == str(tmp_path / 'cat' / 'cache' / 'Videos' / '2025' / '01' / '02'
+                            / 'p_proxy.mp4')
+    assert os.path.samefile(r['path'], src)                 # the same bytes, no space
+    assert (r['width'], r['height']) == (640, 360)
+    assert r['characteristic'] == 'VIDEO PROXY MP4 720P' and r['size'] == os.path.getsize(src)
+    assert r['duration'] and r['duration'] > 1.5
+    assert not [n for n in os.listdir(os.path.dirname(r['path'])) if '.partial.' in n]
+
+    # A re-run (the migration, a re-import) finds it in place and changes nothing.
+    again = u.create_video_proxy(src, str(tmp_path / 'cat'),
+                                 creation_date=datetime(2025, 1, 2), name_stem='p')
+    assert again['path'] == r['path'] and os.path.samefile(again['path'], src)
+
+
+@needs_ffmpeg
+def test_across_filesystems_the_original_is_copied_instead(tmp_path, monkeypatch):
+    from datetime import datetime
+    u = _local(monkeypatch)
+    src = _clip(str(tmp_path / 'cat' / 'Videos' / 'x.mp4'))
+
+    def _cross_device(a, b):
+        raise OSError(18, 'Invalid cross-device link')
+    monkeypatch.setattr(u.os, 'link', _cross_device)
+    r = u.create_video_proxy(src, str(tmp_path / 'cat'), creation_date=datetime(2025, 1, 2),
+                             name_stem='x')
+    assert r['action'] == 'passthrough' and os.path.exists(r['path'])
+    assert not os.path.samefile(r['path'], src)
+    with open(r['path'], 'rb') as a, open(src, 'rb') as b:
+        assert a.read() == b.read()
+
+
+@needs_ffmpeg
+def test_an_older_service_answering_passthrough_is_handled_here(tmp_path, monkeypatch):
+    """
+    A transcode service built before this change answers passthrough with the
+    duration only, and does so for a .mov too. The .mov is remuxed here into a
+    real MP4; the .mp4 is linked and its shape probed here.
+    """
+    from datetime import datetime
+    from lib import utilities as u
+    monkeypatch.setattr(u, '_catalog_relative', lambda *a: ('cat', ['src', 'proxy']))
+    monkeypatch.setattr(u, '_transcode_request',
+                        lambda *a, **k: (200, {'action': 'passthrough', 'duration': 2.0}))
+    cat = str(tmp_path / 'cat')
+
+    mov = _clip(str(tmp_path / 'cat' / 'Videos' / 'm.mov'))
+    r = u.create_video_proxy(mov, cat, creation_date=datetime(2025, 1, 2), name_stem='m')
+    assert r['action'] == 'remux' and os.path.exists(r['path'])
+    assert 'mp4' in _format(r['path']) and not os.path.samefile(r['path'], mov)
+
+    mp4 = _clip(str(tmp_path / 'cat' / 'Videos' / 'n.mp4'))
+    r = u.create_video_proxy(mp4, cat, creation_date=datetime(2025, 1, 2), name_stem='n')
+    assert r['action'] == 'passthrough' and os.path.samefile(r['path'], mp4)
+    assert (r['width'], r['height']) == (640, 360)
 
 
 @needs_ffmpeg
